@@ -1,0 +1,34 @@
+ZTE Family Toolbox — сборка из исходников
+=========================================
+
+В архиве находится только исходный код (C#/WPF), без папки payload.
+Исходники используют иконку Resources\ZteToolbox.ico и настройки из
+ZteToolbox.csproj. Папка payload (ADB/fastboot/EDL/scrcpy и т.д.) намеренно
+не включена в исходники, чтобы не дублировать ~156 МБ, поэтому для сборки
+её нужно взять из готового пакета ..\build.
+
+Порядок действий:
+
+1. Скопируйте ..\build\payload в корень исходников (рядом с ZteToolbox.csproj).
+2. Установите .NET 10 SDK для Windows x64.
+3. Соберите приложение:
+   dotnet build -c Debug
+
+4. (необязательно) Запустите офлайн-тесты. Для них также нужен payload
+   в корне исходников:
+   dotnet run --project tests\ZteToolbox.Tests
+
+5. Для компактного релиза выполните:
+   dotnet publish -c Release -r win-x64 --self-contained true `
+     -p:PublishSingleFile=true `
+     -p:IncludeNativeLibrariesForSelfExtract=true `
+     -p:EnableCompressionInSingleFile=true `
+     -p:DebugType=None -p:DebugSymbols=false
+
+Готовый одиночный файл появится в:
+   bin\Release\net10.0-windows\win-x64\publish
+
+Вместе с ним должны лежать ZteToolbox.exe, payload\ и README.md.
+Запускайте ZteToolbox.exe только от имени администратора.
+Не запускайте приложение через dotnet или PowerShell — это может
+потребовать лишних прав и создать окно терминала.

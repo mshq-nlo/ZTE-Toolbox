@@ -1,0 +1,17 @@
+# Build output
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.cache
+*.pdb
+
+# Bundled runtime payload (ADB / fastboot / EDL / scrcpy / per-model files).
+# It is not stored in git: take it from the release archive, see source/BUILD-FROM-SOURCE.txt
+payload/
+source/payload/
+
+# Release artifacts
+*.7z
+*.zip

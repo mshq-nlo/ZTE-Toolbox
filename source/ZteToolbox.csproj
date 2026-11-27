@@ -1,0 +1,49 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>ZteToolbox</RootNamespace>
+    <AssemblyName>ZteToolbox</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Resources\ZteToolbox.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <Authors>ZTE Family Toolbox Native</Authors>
+    <Product>ZTE Family Toolbox Native</Product>
+    <Description>Native Windows toolbox for ZTE / Nubia / Red Magic devices.</Description>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <PublishReadyToRun>false</PublishReadyToRun>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="tests\**" />
+    <Page Remove="tests\**" />
+    <ApplicationDefinition Remove="tests\**" />
+    <Resource Remove="tests\**" />
+    <None Remove="tests\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Localization\*.json" />
+    <Resource Include="Resources\ZteToolbox.ico" />
+  </ItemGroup>
+
+  <Target Name="CopyPayloadOnPublish" AfterTargets="Publish">
+    <ItemGroup>
+      <PayloadFiles Include="$(MSBuildProjectDirectory)\payload\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(PayloadFiles)"
+          DestinationFiles="@(PayloadFiles->'$(PublishDir)payload\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\README.md"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

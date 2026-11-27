@@ -1,0 +1,80 @@
+﻿using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Threading;
+using ZteToolbox.Services;
+
+namespace ZteToolbox;
+
+public partial class App : Application
+{
+    public static AppServices Services { get; private set; } = null!;
+
+    /// <summary>
+    /// Detaches an inherited console. This closes the console window when the
+    /// app was started with "dotnet ZteToolbox.dll" instead of ZteToolbox.exe,
+    /// and is a no-op for the normal GUI executable.
+    /// </summary>
+    [DllImport("kernel32.dll")]
+    private static extern bool FreeConsole();
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        FreeConsole();
+        base.OnStartup(e);
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+        TaskScheduler.UnobservedTaskException += (_, args) => args.SetObserved();
+
+        Services = new AppServices();
+        try
+        {
+            Services.Initialize();
+            Services.Localization.Apply(Services.Settings.Current.Language);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                "ZTE Toolbox could not start.\n\n" + ex.Message +
+                "\n\nMake sure the 'payload' folder is next to ZteToolbox.exe.",
+                "ZTE Toolbox", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
+            return;
+        }
+    }
+
+    private static void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        try
+        {
+            Services?.Log.Error("App", e.Exception.ToString());
+        }
+        catch
+        {
+            // ignore logging failure
+        }
+
+        MessageBox.Show(e.Exception.Message, "ZTE Toolbox", MessageBoxButton.OK, MessageBoxImage.Error);
+        e.Handled = true;
+    }
+
+    private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        if (e.ExceptionObject is Exception ex)
+        {
+            try
+            {
+                Services?.Log.Error("App", ex.ToString());
+            }
+            catch
+            {
+                // ignore
+            }
+        }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        Services?.Theme?.Dispose();
+        base.OnExit(e);
+    }
+}

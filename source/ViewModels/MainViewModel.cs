@@ -1,0 +1,2113 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using Microsoft.Win32;
+using ZteToolbox.Models;
+using ZteToolbox.Services;
+using ZteToolbox.Views;
+
+namespace ZteToolbox.ViewModels;
+
+public sealed class MainViewModel : ObservableObject
+{
+    private readonly AppServices _s;
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
+    private DeviceSnapshot _device = DeviceSnapshot.Empty;
+    private ToolboxModel? _selectedModel;
+    private PortInfo? _selectedPort;
+    private string _selectedMemory = EdlStorage.Auto;
+    private string _searchText = "";
+    private string _statusText = "";
+    private string _operationTitle = "";
+    private bool _isBusy;
+    private bool _progressIndeterminate;
+    private double _progressPercent;
+    private CancellationTokenSource? _operationCts;
+    private string _selectedLanguage = "zh-CN";
+    private string _slot = "";
+    private string _targetSlot = "a";
+    private string _bootImagePath = "";
+    private string _magiskApkPath = "";
+    private string _patchedBootPath = "";
+    private string _flashSource = "";
+    private PartitionLocation? _selectedPartition;
+    private bool _includeUserData;
+    private string _partitionStatus = "";
+    private string _lastAutoProduct = "";
+    private string _driverServiceState = "unknown";
+    private bool _testSigningEnabled;
+    private bool _secureBootEnabled;
+    private bool _showLogPanel = true;
+    private string _selectedTheme = ThemeService.Auto;
+
+    public MainViewModel(AppServices services)
+    {
+        _s = services;
+        CancelCommand = new RelayCommand(CancelOperation, () => IsBusy);
+        RefreshCommand = new RelayCommand(() => _ = RefreshDeviceAsync(showStatus: true));
+        SelectedLanguage = services.Settings.Current.Language;
+        _flashSource = services.Settings.Current.LastFlashFolder ?? "";
+        _bootImagePath = services.Settings.Current.LastImageFolder ?? "";
+        _magiskApkPath = string.IsNullOrWhiteSpace(services.Settings.Current.MagiskApk)
+            ? services.Paths.MagiskApk
+            : services.Settings.Current.MagiskApk!;
+        _includeUserData = false;
+        _showLogPanel = services.Settings.Current.ShowLogPanel;
+        _selectedTheme = ThemeService.Normalize(services.Settings.Current.Theme);
+
+        foreach (var model in services.Models.Models.OrderBy(m => m.EnglishName).ThenBy(m => m.Product))
+            Models.Add(model);
+
+        foreach (var language in LocalizationService.Languages)
+            Languages.Add(language);
+
+        BuildThemeOptions();
+
+        SelectedModel = services.Models.Find(services.Settings.Current.SelectedProduct);
+        if (SelectedModel is null && Models.Count > 0)
+            SelectedModel = Models.FirstOrDefault();
+
+        _ = RefreshDeviceAsync();
+        _ = RefreshDriverStatusAsync();
+    }
+
+    public AppServices Services => _s;
+    public ObservableCollection<ToolboxModel> Models { get; } = [];
+    public ObservableCollection<PortInfo> Ports { get; } = [];
+    public ObservableCollection<string> MemoryOptions { get; } = [EdlStorage.Auto, EdlStorage.Ufs, EdlStorage.Emmc, EdlStorage.Spinor];
+    public ObservableCollection<LanguageOption> Languages { get; } = [];
+    public ObservableCollection<ThemeOption> Themes { get; } = [];
+    public ObservableCollection<PartitionLocation> Partitions { get; } = [];
+    public ObservableCollection<LogEntry> Logs => _s.Log.Entries;
+    public string LogFolder => _s.Log.LogDirectory;
+    public string ApplicationVersion => "1.0.0";
+
+    public DeviceSnapshot Device
+    {
+        get => _device;
+        private set
+        {
+            _device = value;
+            OnPropertyChanged();
+            NotifyDeviceDerived();
+        }
+    }
+
+    public ToolboxModel? SelectedModel
+    {
+        get => _selectedModel;
+        set
+        {
+            if (!SetProperty(ref _selectedModel, value)) return;
+            if (value is not null)
+            {
+                _s.Settings.Current.SelectedProduct = value.Product;
+                if (!string.IsNullOrWhiteSpace(value.StorageType))
+                    SelectedMemory = value.StorageType;
+            }
+            _s.Settings.Save();
+            OnPropertyChanged(nameof(HasModel));
+            OnPropertyChanged(nameof(ModelTitle));
+            OnPropertyChanged(nameof(ModelSchemeText));
+            OnPropertyChanged(nameof(ModelLayoutText));
+            OnPropertyChanged(nameof(ModelCpuText));
+            OnPropertyChanged(nameof(ModelBootPartitionText));
+            OnPropertyChanged(nameof(ModelUnlockSupportText));
+            OnPropertyChanged(nameof(CanUnlock));
+            OnPropertyChanged(nameof(HasFlashSource));
+            OnPropertyChanged(nameof(MismatchWarning));
+        }
+    }
+
+    public PortInfo? SelectedPort
+    {
+        get => _selectedPort;
+        set
+        {
+            if (!SetProperty(ref _selectedPort, value)) return;
+            if (value is { IsEdl: true })
+            {
+                _s.Settings.Current.LastEdlPort = value.Number;
+                _s.Settings.Save();
+            }
+            OnPropertyChanged(nameof(PortText));
+        }
+    }
+
+    public string SelectedMemory
+    {
+        get => _selectedMemory;
+        set
+        {
+            if (!SetProperty(ref _selectedMemory, value)) return;
+            OnPropertyChanged(nameof(StorageChoiceText));
+        }
+    }
+
+    public string SearchText
+    {
+        get => _searchText;
+        set => SetProperty(ref _searchText, value);
+    }
+
+    public string StatusText
+    {
+        get => _statusText;
+        private set => SetProperty(ref _statusText, value);
+    }
+
+    public string OperationTitle
+    {
+        get => _operationTitle;
+        private set => SetProperty(ref _operationTitle, value);
+    }
+
+    public bool IsBusy
+    {
+        get => _isBusy;
+        private set
+        {
+            if (!SetProperty(ref _isBusy, value)) return;
+            OnPropertyChanged(nameof(IsIdle));
+            CancelCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    public bool IsIdle => !IsBusy;
+
+    public bool ProgressIndeterminate
+    {
+        get => _progressIndeterminate;
+        private set => SetProperty(ref _progressIndeterminate, value);
+    }
+
+    public double ProgressPercent
+    {
+        get => _progressPercent;
+        private set => SetProperty(ref _progressPercent, value);
+    }
+
+    public string SelectedLanguage
+    {
+        get => _selectedLanguage;
+        set
+        {
+            if (string.IsNullOrWhiteSpace(value) || !SetProperty(ref _selectedLanguage, value)) return;
+            _s.Settings.Current.Language = value;
+            _s.Settings.Save();
+            _s.Localization.Apply(value);
+            OnPropertyChanged(nameof(LanguageDisplay));
+            LanguageChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    public string LanguageDisplay => _s.Localization.LanguageName(SelectedLanguage);
+
+    public string SelectedTheme
+    {
+        get => _selectedTheme;
+        set
+        {
+            var normalized = ThemeService.Normalize(value);
+            if (!SetProperty(ref _selectedTheme, normalized)) return;
+            _s.Settings.Current.Theme = normalized;
+            _s.Settings.Save();
+            _s.Theme.SetMode(normalized);
+        }
+    }
+
+    public string Slot
+    {
+        get => _slot;
+        private set
+        {
+            if (!SetProperty(ref _slot, value)) return;
+            OnPropertyChanged(nameof(DeviceSlotText));
+        }
+    }
+
+    public string TargetSlot
+    {
+        get => _targetSlot;
+        set => SetProperty(ref _targetSlot, value);
+    }
+
+    public string BootImagePath
+    {
+        get => _bootImagePath;
+        set
+        {
+            if (!SetProperty(ref _bootImagePath, value)) return;
+            OnPropertyChanged(nameof(HasBootImage));
+        }
+    }
+
+    public string MagiskApkPath
+    {
+        get => _magiskApkPath;
+        set => SetProperty(ref _magiskApkPath, value);
+    }
+
+    public string PatchedBootPath
+    {
+        get => _patchedBootPath;
+        private set
+        {
+            if (!SetProperty(ref _patchedBootPath, value)) return;
+            OnPropertyChanged(nameof(HasPatchedBoot));
+        }
+    }
+
+    public string FlashSource
+    {
+        get => _flashSource;
+        set
+        {
+            if (!SetProperty(ref _flashSource, value)) return;
+            _s.Settings.Current.LastFlashFolder = value;
+            _s.Settings.Save();
+            OnPropertyChanged(nameof(HasFlashSource));
+            OnPropertyChanged(nameof(FlashSourceName));
+        }
+    }
+
+    public PartitionLocation? SelectedPartition
+    {
+        get => _selectedPartition;
+        set
+        {
+            if (!SetProperty(ref _selectedPartition, value)) return;
+            OnPropertyChanged(nameof(HasSelectedPartition));
+            OnPropertyChanged(nameof(SelectedPartitionText));
+        }
+    }
+
+    public bool IncludeUserData
+    {
+        get => _includeUserData;
+        set => SetProperty(ref _includeUserData, value);
+    }
+
+    public string PartitionStatus
+    {
+        get => _partitionStatus;
+        private set => SetProperty(ref _partitionStatus, value);
+    }
+
+    public bool ShowLogPanel
+    {
+        get => _showLogPanel;
+        set
+        {
+            if (!SetProperty(ref _showLogPanel, value)) return;
+            _s.Settings.Current.ShowLogPanel = value;
+            _s.Settings.Save();
+        }
+    }
+
+    public string BackupFolder
+    {
+        get => _s.Settings.Current.BackupFolder;
+        set
+        {
+            if (string.IsNullOrWhiteSpace(value)) return;
+            _s.Settings.Current.BackupFolder = value;
+            _s.Paths.BackupRoot = value;
+            _s.Settings.Save();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool TestSigningEnabled
+    {
+        get => _testSigningEnabled;
+        private set
+        {
+            if (!SetProperty(ref _testSigningEnabled, value)) return;
+            OnPropertyChanged(nameof(TestSigningStatusText));
+        }
+    }
+
+    public bool SecureBootEnabled
+    {
+        get => _secureBootEnabled;
+        private set
+        {
+            if (!SetProperty(ref _secureBootEnabled, value)) return;
+            OnPropertyChanged(nameof(SecureBootStatusText));
+        }
+    }
+
+    public string DriverServiceState
+    {
+        get => _driverServiceState;
+        private set
+        {
+            if (!SetProperty(ref _driverServiceState, value)) return;
+            OnPropertyChanged(nameof(DriverStatusText));
+        }
+    }
+
+    public string TestSigningStatusText => TestSigningEnabled
+        ? L("common.enabled", "Enabled")
+        : L("common.disabled", "Disabled");
+
+    public string SecureBootStatusText => SecureBootEnabled
+        ? L("common.enabled", "Enabled")
+        : L("common.disabled", "Disabled");
+
+    public string DriverStatusText => DriverServiceState switch
+    {
+        "running" => L("driver.stateRunning", "Running"),
+        "installed" => L("driver.stateInstalled", "Installed"),
+        "not-installed" => L("driver.stateMissing", "Not installed"),
+        _ => L("common.unknown", "Unknown")
+    };
+
+    public string DeviceStatusText
+    {
+        get
+        {
+            if (!Device.IsConnected) return L("device.notConnected", "No device connected");
+            var model = !string.IsNullOrWhiteSpace(Device.DisplayModel) && Device.DisplayModel != "—"
+                ? " · " + Device.DisplayModel
+                : "";
+            return ModeLocalized(Device.Mode) + model;
+        }
+    }
+
+    public string DeviceProductText
+    {
+        get
+        {
+            var model = _s.Models.Find(Device.Product) ?? _s.Models.Find(Device.FastbootProduct);
+            return model?.ShortName ?? Device.DisplayModel;
+        }
+    }
+
+    public string DeviceSerialText => string.IsNullOrWhiteSpace(Device.Serial) ? "—" : Device.Serial;
+    public string DeviceAndroidText => string.IsNullOrWhiteSpace(Device.AndroidVersion) ? "—" : Device.AndroidVersion;
+    public string DeviceSlotText => !string.IsNullOrWhiteSpace(Device.Slot) ? Device.Slot
+        : !string.IsNullOrWhiteSpace(Device.FastbootSlot) ? Device.FastbootSlot
+        : string.IsNullOrWhiteSpace(Slot) ? "—" : Slot;
+
+    public string DeviceBootloaderText => Device.BootloaderState.ToLowerInvariant() switch
+    {
+        "unlocked" => L("device.unlocked", "Unlocked"),
+        "locked" => L("device.locked", "Locked"),
+        "orange" => L("device.unlocked", "Unlocked"),
+        "green" or "yellow" => L("device.locked", "Locked"),
+        "" => "—",
+        var state => state
+    };
+
+    public string DeviceBootloaderCheckText
+    {
+        get
+        {
+            if (!Device.IsConnected || string.IsNullOrWhiteSpace(Device.BootloaderState))
+                return "—";
+            if (Device.BootloaderSource.Equals("Fastboot getvar", StringComparison.OrdinalIgnoreCase))
+                return L("device.blFastboot", "Verified via fastboot");
+            var confidence = Device.BootloaderConfidence switch
+            {
+                "high" => L("device.confidenceHigh", "High confidence"),
+                "medium" => L("device.confidenceMedium", "Medium confidence"),
+                _ => L("device.confidenceLow", "Low confidence")
+            };
+            return _s.Localization.Format("device.blAdb", "ADB properties · {0}", confidence);
+        }
+    }
+
+    public string DeviceRootText
+    {
+        get
+        {
+            if (!Device.IsConnected) return "—";
+            var root = Device.Root;
+            if (!root.IsDetected)
+            {
+                if (root.ManagerInstalled)
+                    return _s.Localization.Format("device.rootManagerOnly",
+                        "Not rooted · {0} installed",
+                        string.IsNullOrWhiteSpace(root.Manager) ? L("device.rootManager", "Root manager") : root.Manager);
+                return L("device.notRooted", "Not rooted");
+            }
+            var manager = string.IsNullOrWhiteSpace(root.Manager)
+                ? L("device.rooted", "Rooted")
+                : root.Manager;
+            return string.IsNullOrWhiteSpace(root.Version) ? manager : $"{manager} {root.Version}";
+        }
+    }
+
+    public string DeviceRootHint
+    {
+        get
+        {
+            if (!Device.IsConnected) return "";
+            var root = Device.Root;
+            if (root.IsDetected)
+                return string.IsNullOrWhiteSpace(root.Evidence)
+                    ? L("device.rootGranted", "Root access granted")
+                    : root.Evidence;
+            if (root.ManagerInstalled)
+                return L("device.rootNoGrant", "Manager app found, but su access is not granted.");
+            return L("device.rootClean", "No su binary or manager package detected.");
+        }
+    }
+
+    public string DeviceFirmwareText => Device.IsConnected && !string.IsNullOrWhiteSpace(Device.Firmware.Name)
+        ? Device.Firmware.DisplayName
+        : "—";
+
+    public string DeviceFirmwareHint
+    {
+        get
+        {
+            if (!Device.IsConnected) return "";
+            var parts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(Device.Firmware.Android))
+                parts.Add("Android " + Device.Firmware.Android);
+            if (!string.IsNullOrWhiteSpace(Device.Firmware.SecurityPatch))
+                parts.Add("patch " + Device.Firmware.SecurityPatch);
+            if (!string.IsNullOrWhiteSpace(Device.Firmware.Build)
+                && !Device.Firmware.DisplayName.Contains(Device.Firmware.Build, StringComparison.OrdinalIgnoreCase))
+                parts.Add(Device.Firmware.Build);
+            return string.Join(" · ", parts);
+        }
+    }
+
+    public string DeviceIntegrityWarning
+    {
+        get
+        {
+            if (!Device.IsConnected) return "";
+            if (Device.BootloaderRootConflict)
+                return L("device.rootLockedConflict",
+                    "Root is active while the bootloader reports locked. This can be a spoofer or an engineering build.");
+            if (Device.BootloaderConflict)
+                return _s.Localization.Format("device.blConflict",
+                    "Bootloader signals conflict ({0}). Treat the state as unverified.",
+                    Device.BootloaderConflictDetail);
+            return "";
+        }
+    }
+
+    public string DeviceModeText => ModeLocalized(Device.Mode);
+    public string DeviceDescription => string.IsNullOrWhiteSpace(Device.Description) ? "—" : Device.Description;
+
+    public bool HasDevice => Device.IsConnected;
+    public bool HasAdb => Device.IsAdb;
+    public bool HasFastboot => Device.IsFastboot;
+    public bool HasEdl => Device.Mode == DeviceMode.Edl;
+    public bool HasModel => SelectedModel is not null;
+    public bool HasBootImage => File.Exists(BootImagePath);
+    public bool HasPatchedBoot => File.Exists(PatchedBootPath);
+    public bool HasFlashSource => !string.IsNullOrWhiteSpace(FlashSource)
+                                  && (File.Exists(FlashSource) || Directory.Exists(FlashSource));
+    public bool HasSelectedPartition => SelectedPartition is not null;
+    public bool CanUnlock => SelectedModel?.SupportsUnlock == true;
+    public bool IsEdlPortSelected => SelectedPort?.IsEdl == true;
+    public string FlashSourceName => string.IsNullOrWhiteSpace(FlashSource)
+        ? L("flash.noPackage", "No package selected")
+        : Path.GetFileName(FlashSource.TrimEnd(Path.DirectorySeparatorChar));
+    public string SelectedPartitionText => SelectedPartition is null
+        ? L("partition.noneSelected", "No partition selected")
+        : $"{SelectedPartition.Name}  ·  LUN {SelectedPartition.Lun}  ·  {SelectedPartition.SizeText}";
+    public string PortText => SelectedPort is null ? "—" : SelectedPort.ToString();
+    public string ModelTitle => SelectedModel?.DisplayName ?? L("model.none", "No model selected");
+    public string ModelSchemeText => SelectedModel is null ? "—" : SchemeName(SelectedModel.BlPlan);
+    public string ModelLayoutText => SelectedModel is null ? "—" : SelectedModel.ParLayout;
+    public string ModelCpuText => SelectedModel?.Cpu ?? "—";
+    public string ModelBootPartitionText => SelectedModel?.BootPartition ?? "—";
+    public string ModelUnlockSupportText => SelectedModel is null
+        ? "—"
+        : SelectedModel.SupportsUnlock ? L("common.supported", "Supported") : L("common.notSupported", "Not supported");
+    public string StorageChoiceText => SelectedMemory switch
+    {
+        EdlStorage.Ufs => "UFS",
+        EdlStorage.Emmc => "eMMC",
+        EdlStorage.Spinor => "SPI NOR",
+        _ => L("common.auto", "Auto")
+    };
+
+    public string MismatchWarning
+    {
+        get
+        {
+            if (!Device.IsConnected || SelectedModel is null) return "";
+            var detected = _s.Models.Find(Device.Product) ?? _s.Models.Find(Device.FastbootProduct);
+            if (detected is null || detected.Product == SelectedModel.Product) return "";
+            return _s.Localization.Format("device.modelMismatch",
+                "Connected device is {0}, but {1} is selected.",
+                detected.ShortName, SelectedModel.ShortName);
+        }
+    }
+
+    public event EventHandler? LanguageChanged;
+
+    public void RefreshLocalizedProperties()
+    {
+        BuildThemeOptions();
+        foreach (var name in new[]
+                 {
+                     nameof(DeviceStatusText), nameof(DeviceModeText), nameof(ModelSchemeText),
+                     nameof(ModelUnlockSupportText), nameof(StorageChoiceText), nameof(DriverStatusText),
+                     nameof(TestSigningStatusText), nameof(SecureBootStatusText), nameof(MismatchWarning),
+                     nameof(LanguageDisplay), nameof(FlashSourceName), nameof(SelectedPartitionText),
+                     nameof(ModelTitle), nameof(DeviceBootloaderText), nameof(DeviceBootloaderCheckText),
+                     nameof(DeviceRootText), nameof(DeviceRootHint), nameof(DeviceFirmwareText),
+                     nameof(DeviceFirmwareHint), nameof(DeviceIntegrityWarning), nameof(SelectedTheme)
+                 })
+            OnPropertyChanged(name);
+    }
+
+    private void BuildThemeOptions()
+    {
+        if (Themes.Count == 0)
+        {
+            Themes.Add(new ThemeOption(ThemeService.Auto, ""));
+            Themes.Add(new ThemeOption(ThemeService.Light, ""));
+            Themes.Add(new ThemeOption(ThemeService.Dark, ""));
+        }
+
+        Themes[0].Name = L("theme.auto", "Auto (System)");
+        Themes[1].Name = L("theme.light", "Light");
+        Themes[2].Name = L("theme.dark", "Dark");
+    }
+
+    public RelayCommand CancelCommand { get; }
+    public RelayCommand RefreshCommand { get; }
+
+    public void CancelOperation()
+    {
+        try { _operationCts?.Cancel(); } catch { }
+    }
+
+    public async Task RefreshDeviceAsync(bool showStatus = false)
+    {
+        if (IsBusy) return;
+        if (!await _refreshGate.WaitAsync(0)) return;
+        try
+        {
+            if (showStatus) SetStatus(L("status.scanning", "Scanning for connected devices..."));
+            var snapshot = await _s.Detector.DetectAsync(forceRoot: showStatus);
+            Device = snapshot;
+
+            var selectedName = SelectedPort?.Name;
+            Ports.Clear();
+            foreach (var port in snapshot.Ports.OrderBy(p => p.Number))
+                Ports.Add(port);
+
+            var selected = Ports.FirstOrDefault(p => p.Name.Equals(selectedName, StringComparison.OrdinalIgnoreCase));
+            selected ??= snapshot.EdlPort ?? snapshot.DiagPort;
+            if (selected is not null)
+                SelectedPort = selected;
+            else if (SelectedPort is not null && !Ports.Contains(SelectedPort))
+                SelectedPort = null;
+
+            AutoSelectModel(snapshot);
+
+            if (showStatus)
+                SetStatus(Device.IsConnected
+                    ? _s.Localization.Format("status.detected", "Detected: {0}", DeviceStatusText)
+                    : L("status.noDevice", "No device detected. Connect a phone or put it into 9008 mode."));
+        }
+        catch (Exception ex)
+        {
+            _s.Log.Trace("device", "Detection failed: " + ex.Message);
+            if (showStatus) SetStatus(ex.Message);
+        }
+        finally
+        {
+            _refreshGate.Release();
+        }
+    }
+
+    private void AutoSelectModel(DeviceSnapshot snapshot)
+    {
+        var detected = _s.Models.Find(snapshot.Product)
+                       ?? _s.Models.Find(snapshot.FastbootProduct)
+                       ?? _s.Models.FindByProductOrName(snapshot.DeviceName);
+        if (detected is null) return;
+        if (_lastAutoProduct.Equals(detected.Product, StringComparison.OrdinalIgnoreCase)) return;
+        _lastAutoProduct = detected.Product;
+        if (SelectedModel is null || SelectedModel.Product != detected.Product)
+        {
+            SelectedModel = detected;
+            _s.Log.Info("device", $"Matched connected product {detected.Product} to {detected.DisplayName}.");
+        }
+    }
+
+    private void NotifyDeviceDerived()
+    {
+        foreach (var name in new[]
+                 {
+                     nameof(DeviceStatusText), nameof(DeviceProductText), nameof(DeviceSerialText),
+                     nameof(DeviceAndroidText), nameof(DeviceSlotText), nameof(DeviceBootloaderText),
+                     nameof(DeviceModeText), nameof(DeviceDescription), nameof(HasDevice), nameof(HasAdb),
+                     nameof(HasFastboot), nameof(HasEdl), nameof(MismatchWarning), nameof(IsEdlPortSelected),
+                     nameof(DeviceBootloaderText), nameof(DeviceBootloaderCheckText), nameof(DeviceRootText),
+                     nameof(DeviceRootHint), nameof(DeviceFirmwareText), nameof(DeviceFirmwareHint),
+                     nameof(DeviceIntegrityWarning), nameof(DeviceProductText)
+                 })
+            OnPropertyChanged(name);
+    }
+
+    private string ModeLocalized(DeviceMode mode) => mode switch
+    {
+        DeviceMode.Adb => "ADB",
+        DeviceMode.AdbRecovery => L("mode.adbRecovery", "ADB · Recovery"),
+        DeviceMode.AdbSideload => L("mode.adbSideload", "ADB · Sideload"),
+        DeviceMode.AdbUnauthorized => L("mode.adbUnauthorized", "ADB · Unauthorized"),
+        DeviceMode.Fastboot => "Fastboot",
+        DeviceMode.Fastbootd => "Fastbootd",
+        DeviceMode.Edl => "EDL 9008",
+        DeviceMode.QcDiag => L("mode.diag", "QDLoader · Diag"),
+        _ => L("mode.none", "No device")
+    };
+
+    private string SchemeName(string scheme) => scheme switch
+    {
+        "direct" => L("scheme.direct", "Direct fastboot"),
+        "flashabl" => L("scheme.flashabl", "EDL ABL exploit"),
+        "efisp" => L("scheme.efisp", "EDL efisp exploit"),
+        "avb" => L("scheme.avb", "EDL AVB / UEFI exploit"),
+        "special__ailsa_ii" => L("scheme.ailsa", "EDL ailsa II exploit"),
+        "n" => L("scheme.none", "Bootloader unlock not supported"),
+        _ => string.IsNullOrWhiteSpace(scheme) ? "—" : scheme
+    };
+
+    public void SetStatus(string text) => StatusText = text;
+
+    private async Task ExecuteAsync(string title, Func<CancellationToken, Task> action)
+    {
+        if (IsBusy)
+        {
+            MessageBox.Show(L("busy.message", "Another operation is already running. Wait for it to finish or cancel it."),
+                "ZTE Toolbox", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        IsBusy = true;
+        OperationTitle = title;
+        StatusText = title;
+        ProgressIndeterminate = true;
+        ProgressPercent = 0;
+        _operationCts = new CancellationTokenSource();
+        try
+        {
+            await action(_operationCts.Token);
+            if (!StatusText.Equals(L("status.cancelled", "Operation cancelled."), StringComparison.Ordinal))
+                SetStatus(L("status.done", "Done."));
+        }
+        catch (OperationCanceledException)
+        {
+            _s.Log.Warn("app", title + " cancelled by user.");
+            SetStatus(L("status.cancelled", "Operation cancelled."));
+        }
+        catch (Exception ex)
+        {
+            _s.Log.Error("app", ex.ToString());
+            SetStatus(ex.Message);
+            MessageBox.Show(ex.Message, title, MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            ProgressIndeterminate = false;
+            IsBusy = false;
+            try { _operationCts.Dispose(); } catch { }
+            _operationCts = null;
+            await RefreshDeviceAsync();
+        }
+    }
+
+    private IProgress<BackupProgress> CreateProgress() => new Progress<BackupProgress>(p =>
+    {
+        ProgressIndeterminate = false;
+        ProgressPercent = Math.Clamp(p.Percent, 0, 100);
+        SetStatus(p.Message);
+    });
+
+    private ToolboxModel RequireModel() => SelectedModel
+        ?? throw new InvalidOperationException(L("error.selectModel", "Select the device model first."));
+
+    private int RequireEdlPort()
+    {
+        if (SelectedPort is { IsEdl: true }) return SelectedPort.Number;
+        var port = Device.EdlPort ?? Ports.FirstOrDefault(p => p.IsEdl);
+        if (port is not null)
+        {
+            SelectedPort = port;
+            return port.Number;
+        }
+        throw new InvalidOperationException(L("error.noEdlPort",
+            "No Qualcomm 9008 (EDL) port found. Put the phone into EDL mode and install the QDLoader driver."));
+    }
+
+    private int RequireDiagPort()
+    {
+        if (SelectedPort is { IsDiag: true }) return SelectedPort.Number;
+        var port = Device.DiagPort ?? Ports.FirstOrDefault(p => p.IsDiag);
+        if (port is not null)
+        {
+            SelectedPort = port;
+            return port.Number;
+        }
+        throw new InvalidOperationException(L("error.noDiagPort",
+            "No diagnostic (Diag) port found. Enable USB debugging, then use 'Enable Diag mode' or dial *#*#2846579#*#* and select the diagnostic USB mode."));
+    }
+
+    private async Task<string> RequireFastbootAsync(CancellationToken ct)
+    {
+        var snapshot = await _s.Detector.DetectAsync(ct);
+        Device = snapshot;
+        if (snapshot.IsFastboot) return snapshot.Serial;
+        if (snapshot.IsAdb)
+        {
+            await _s.Adb.RebootAsync(snapshot.Serial, "bootloader", ct);
+            try
+            {
+                var fs = await _s.Detector.WaitForModeAsync(
+                    new HashSet<DeviceMode> { DeviceMode.Fastboot, DeviceMode.Fastbootd },
+                    TimeSpan.FromSeconds(60), ct, SetStatus);
+                Device = fs;
+                return fs.Serial;
+            }
+            catch (TimeoutException)
+            {
+                // fall through to the manual prompt
+            }
+        }
+
+        if (!Confirm(L("prompt.fastboot.title", "Fastboot required"),
+                L("prompt.fastboot.text",
+                    "Put the phone into bootloader (fastboot) mode, connect USB, and click Yes to scan again.")))
+            throw new OperationCanceledException();
+
+        var result = await _s.Detector.WaitForModeAsync(
+            new HashSet<DeviceMode> { DeviceMode.Fastboot, DeviceMode.Fastbootd },
+            TimeSpan.FromMinutes(2), ct, SetStatus);
+        Device = result;
+        return result.Serial;
+    }
+
+    private async Task<int> EnterEdlAsync(ToolboxModel model, CancellationToken ct)
+    {
+        var snapshot = await _s.Detector.DetectAsync(ct);
+        Device = snapshot;
+        if (snapshot.EdlPort is { } existing)
+        {
+            SelectedPort = existing;
+            return existing.Number;
+        }
+
+        var autoAttempted = false;
+        if (snapshot.IsAdb)
+        {
+            if (!Confirm(L("prompt.edl.title", "Enter EDL (9008) mode"),
+                    model.PressKeyToEdl
+                        ? L("prompt.edl.pressKey",
+                            "Disconnect nothing. Hold Volume Up + Volume Down, then click Yes. The phone will reboot and should enter 9008 mode.\n\nYou can release the buttons when the screen turns off.")
+                        : L("prompt.edl.adb",
+                            "The phone will reboot to EDL (9008) mode. Click Yes to continue.")))
+                throw new OperationCanceledException();
+
+            try
+            {
+                if (model.PressKeyToEdl)
+                {
+                    // The original UNLOCKBL-FLASHABL-PRESSKEYTOEDL step reboots to the
+                    // bootloader first; a plain reboot does not reach the key-combo path.
+                    var target = model.BlPlan.Equals("flashabl", StringComparison.OrdinalIgnoreCase)
+                        ? "bootloader" : "";
+                    _s.Log.Info("edl", "ADB reboot target: " +
+                                       (string.IsNullOrEmpty(target) ? "system" : target));
+                    await _s.Adb.RebootAsync(snapshot.Serial, target, ct);
+                }
+                else
+                {
+                    await _s.Adb.RebootAsync(snapshot.Serial, "edl", ct);
+                }
+                autoAttempted = true;
+            }
+            catch (Exception ex)
+            {
+                _s.Log.Warn("edl", "ADB reboot to EDL failed: " + ex.Message);
+            }
+        }
+        else if (snapshot.IsFastboot)
+        {
+            if (!Confirm(L("prompt.edl.title", "Enter EDL (9008) mode"),
+                    L("prompt.edl.fastboot", "The phone will reboot from fastboot to EDL (9008). Click Yes to continue.")))
+                throw new OperationCanceledException();
+            try
+            {
+                await _s.Fastboot.RebootEdlAsync(snapshot.Serial, ct);
+                autoAttempted = true;
+            }
+            catch (Exception ex)
+            {
+                _s.Log.Warn("edl", "fastboot reboot edl failed: " + ex.Message);
+            }
+        }
+
+        if (autoAttempted)
+        {
+            try
+            {
+                var port = await WaitForEdlPortAsync(TimeSpan.FromSeconds(120), ct);
+                return port;
+            }
+            catch (TimeoutException)
+            {
+                _s.Log.Warn("edl", "Automatic EDL entry timed out.");
+            }
+        }
+
+        if (!Confirm(L("prompt.edl.manual.title", "Waiting for 9008"),
+                L("prompt.edl.manual.text",
+                    "Put the phone into EDL (9008) mode now (usually: power off, hold Volume Up + Volume Down while connecting USB).\n\nClick Yes to scan for the Qualcomm 9008 port.")))
+            throw new OperationCanceledException();
+
+        return await WaitForEdlPortAsync(TimeSpan.FromMinutes(3), ct);
+    }
+
+    private async Task<int> WaitForEdlPortAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        var started = DateTime.UtcNow;
+        while (DateTime.UtcNow - started < timeout)
+        {
+            ct.ThrowIfCancellationRequested();
+            var port = _s.Detector.GetPorts().FirstOrDefault(p => p.IsEdl);
+            if (port is not null)
+            {
+                SelectedPort = port;
+                Ports.Clear();
+                foreach (var item in _s.Detector.GetPorts().OrderBy(p => p.Number)) Ports.Add(item);
+                SetStatus(L("status.edlFound", "Qualcomm 9008 port found: ") + port.Name);
+                return port.Number;
+            }
+            SetStatus(L("status.waitingEdl", "Waiting for Qualcomm HS-USB QDLoader 9008..."));
+            await Task.Delay(1200, ct);
+        }
+        throw new TimeoutException(L("error.edlTimeout",
+            "Timed out waiting for the 9008 port. Check the USB cable and the QDLoader driver."));
+    }
+
+    private async Task<EdlSession> OpenEdlSessionAsync(ToolboxModel model, CancellationToken ct)
+    {
+        var port = await EnterEdlAsync(model, ct);
+        SetStatus(L("status.sendingProgrammer", "Sending the EDL programmer..."));
+        var session = await _s.Operations.OpenSessionAsync(model, port, SelectedMemory, ct);
+        SetStatus(L("status.edlReady", "EDL is ready. Storage: ") + session.Memory.ToUpperInvariant());
+        return session;
+    }
+
+    public Task UnlockBootloaderAsync() => ExecuteAsync(
+        L("op.unlock", "Unlock bootloader"), ct => RunUnlockAsync(false, ct));
+
+    public Task LockBootloaderAsync() => ExecuteAsync(
+        L("op.lock", "Lock bootloader"), ct => RunUnlockAsync(true, ct));
+
+    private async Task RunUnlockAsync(bool lockDevice, CancellationToken ct)
+    {
+        var model = RequireModel();
+        if (lockDevice ? !model.SupportsLock : !model.SupportsUnlock)
+            throw new InvalidOperationException(lockDevice
+                ? L("unlock.errorLockUnsupported", "This model does not support bootloader locking in the native app.")
+                : L("unlock.errorUnlockUnsupported", "This model does not have a bootloader unlock plan."));
+
+        if (lockDevice)
+        {
+            await RunBootloaderLockAsync(model, ct);
+            return;
+        }
+
+        var warning = L("unlock.confirmUnlock",
+            "Unlocking the bootloader wipes all user data and disables verified boot. The phone may show a warning screen on every boot.\n\nThe app will first create a safety backup of the original partitions in the backup folder.\n\nDo you want to continue?");
+        if (!Confirm(L("op.unlock", "Unlock bootloader"), warning, destructive: true))
+            return;
+
+        if (model.BlPlan.Equals("direct", StringComparison.OrdinalIgnoreCase))
+        {
+            var fastbootSerial = await RequireFastbootAsync(ct);
+            SetStatus(L("status.fastbootUnlock", "Running fastboot flashing unlock..."));
+            await _s.Fastboot.UnlockAsync(fastbootSerial, ct);
+            MessageBox.Show(L("unlock.deviceConfirm",
+                    "Confirm the operation on the phone screen. The phone may wipe data and reboot."),
+                L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var slot = Device.Slot;
+        if (slot is not ("a" or "b")) slot = Device.FastbootSlot;
+        if (slot is not ("a" or "b")) slot = Slot;
+
+        UnlockBackupManifest? manifest = null;
+        try
+        {
+            var session = await OpenEdlSessionAsync(model, ct);
+            if (model.IsAB && slot is not ("a" or "b"))
+            {
+                SetStatus(L("unlock.readingSlot", "Reading the active slot from the GPT..."));
+                slot = await _s.Operations.GetCurrentSlotEdlAsync(session, ct) ?? "";
+            }
+            if (model.IsAB && slot is not ("a" or "b"))
+                throw new InvalidOperationException(L("unlock.slotUnknown",
+                    "Could not determine the active slot. Refusing to modify the bootloader."));
+            if (!model.IsAB) slot = "";
+            Slot = slot;
+
+            SetStatus(L("unlock.preparing", "Creating a safety backup before modifying the bootloader..."));
+            manifest = await _s.Operations.PrepareUnlockAsync(session, model, slot, CreateProgress(), ct,
+                saved => manifest = saved);
+            _s.Log.Success("unlock", "Safety backup: " + manifest.BackupFolder);
+
+            if (model.BlPlan.StartsWith("special__", StringComparison.OrdinalIgnoreCase))
+            {
+                await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+                MessageBox.Show(L("unlock.specialDone",
+                        "The unlock files were written. The phone will reboot. If it does not boot to the system, enter fastboot and run:\n\nfastboot oem unlock"),
+                    L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            if (model.BlPlan.Equals("efisp", StringComparison.OrdinalIgnoreCase))
+            {
+                await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+                MessageBox.Show(L("unlock.efispDone",
+                        "The efisp exploit was written. The phone should now boot with a yellow unlock warning. The bootloader is unlocked.\n\nImportant: the app must now restore the original abl/efisp partitions. Put the phone into 9008 mode again when prompted."),
+                    L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else
+            {
+                // flashabl / avb: boot to fastboot, run the unlock command, then restore.
+                await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+                var serial = await RequireFastbootAsync(ct);
+                var unlocked = await _s.Fastboot.GetVarAsync(serial, "unlocked", ct);
+                var ranUnlock = false;
+                if (unlocked.Equals("yes", StringComparison.OrdinalIgnoreCase))
+                {
+                    _s.Log.Info("unlock", "Bootloader is already unlocked; skipping fastboot flashing unlock.");
+                    MessageBox.Show(L("unlock.alreadyUnlocked",
+                            "The bootloader is already unlocked. The app will go straight to restoring the original partitions."),
+                        L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                else
+                {
+                    SetStatus(L("status.fastbootUnlock", "Running fastboot flashing unlock..."));
+                    await _s.Fastboot.UnlockAsync(serial, ct);
+                    ranUnlock = true;
+                    MessageBox.Show(L("unlock.screenUnlock",
+                            "Confirm the bootloader unlock on the phone screen now. Wait until the phone shows that the bootloader is unlocked, then click OK."),
+                        L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+
+                if (ranUnlock && model.BlPlanFrp.Equals("y", StringComparison.OrdinalIgnoreCase))
+                    ConfirmWipeAfterPhoneUnlock(manifest);
+            }
+        }
+        catch (OperationCanceledException) when (manifest is null)
+        {
+            throw;
+        }
+        catch (Exception ex) when (manifest is not null)
+        {
+            _s.Log.Error("unlock", "Unlock failed after the first write. Forcing recovery. " + ex);
+            await ForceRestoreAfterUnlockFailureAsync(manifest, ct);
+            return;
+        }
+
+        if (manifest is null) return;
+        if (model.BlPlan.Equals("efisp", StringComparison.OrdinalIgnoreCase)
+            || model.BlPlan.Equals("flashabl", StringComparison.OrdinalIgnoreCase)
+            || model.BlPlan.Equals("avb", StringComparison.OrdinalIgnoreCase))
+            await RestoreAfterUnlockAsync(manifest, ct);
+    }
+
+    private async Task RunBootloaderLockAsync(ToolboxModel model, CancellationToken ct)
+    {
+        var snapshot = await _s.Detector.DetectAsync(ct, forceRoot: true);
+        Device = snapshot;
+
+        if (snapshot.IsAdb)
+        {
+            var rooted = snapshot.Root.IsDetected || snapshot.Root.ManagerInstalled
+                         || await _s.Adb.IsRootAsync(snapshot.Serial, ct)
+                         || await _s.Adb.HasPackageAsync(snapshot.Serial, "com.topjohnwu.magisk", ct);
+            if (rooted)
+            {
+                var manager = string.IsNullOrWhiteSpace(snapshot.Root.Manager)
+                    ? "root / Magisk"
+                    : snapshot.Root.Manager;
+                MessageBox.Show(_s.Localization.Format("unlock.lockRootBlocked",
+                        "Root or Magisk was detected on the phone ({0}). Flash the stock boot/init_boot image and remove root before locking the bootloader.",
+                        manager),
+                    L("op.lock", "Lock bootloader"), MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            if (!ConfirmBootloaderLock(model)) return;
+        }
+        else if (!ConfirmFastbootLock(model))
+        {
+            return;
+        }
+
+        // Locking never uses the EDL unlock exploit path. A fastboot lock leaves every
+        // partition untouched and is the only safe operation the native toolbox can offer.
+        var lockSerial = await RequireFastbootAsync(ct);
+        SetStatus(L("status.fastbootLock", "Running fastboot flashing lock..."));
+        await _s.Fastboot.LockAsync(lockSerial, ct);
+        MessageBox.Show(L("unlock.lockDeviceConfirm",
+                "Confirm the bootloader lock on the phone screen if prompted. The phone may reboot."),
+            L("op.lock", "Lock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private bool ConfirmBootloaderLock(ToolboxModel model)
+    {
+        var owner = Application.Current?.MainWindow;
+        var title = L("unlock.lockWarning1Title", "Lock the bootloader?");
+        var message = L("unlock.lockWarning1Text",
+            "Are you sure you want to lock the bootloader?\n\nLocking is only safe with fully stock firmware, a stock boot image, and no root or system modifications.");
+        if (!SafetyConfirmDialog.Show(owner, title, message,
+                L("common.yes", "Yes"), L("common.noGoBack", "No, go back"), 3))
+            return false;
+
+        var deviceName = model.ShortName;
+        var product = string.IsNullOrWhiteSpace(model.Product) ? "" : " (" + model.Product + ")";
+        title = L("unlock.lockWarning2Title", "Confirm bootloader lock");
+        message = _s.Localization.Format("unlock.lockWarning2Text",
+            "Do you confirm bootloader locking on {0}?\n\nThis can lead to a hard brick, bootloop, data loss, or other errors. The phone must have fully stock firmware and a stock boot image. Do not disconnect USB or power off the phone during the operation.",
+            deviceName + product);
+        return SafetyConfirmDialog.Show(owner, title, message,
+            L("common.yes", "Yes"), L("common.noGoBack", "No, go back"), 3);
+    }
+
+    private bool ConfirmFastbootLock(ToolboxModel model)
+    {
+        var owner = Application.Current?.MainWindow;
+        var title = L("unlock.fastbootLockTitle", "Confirm bootloader lock");
+        var message = _s.Localization.Format("unlock.fastbootLockText",
+            "The phone is connected in fastboot mode, so the app cannot verify that boot/init_boot is stock.\n\nLocking a phone with a patched boot image can hard-brick it. Flash the stock boot/init_boot image and remove root first.\n\nDevice: {0}",
+            model.ShortName);
+        return LockConfirmDialog.Show(owner, title, message,
+            L("unlock.fastbootLockCheck", "I flashed the stock boot/init_boot image and removed root."),
+            L("unlock.fastbootLockInputLabel", "Type LOCK to confirm:"),
+            L("unlock.fastbootLockConfirm", "Lock bootloader"),
+            L("common.cancel", "Cancel"), "LOCK");
+    }
+
+    private void ConfirmWipeAfterPhoneUnlock(UnlockBackupManifest manifest)
+    {
+        var confirmed = Confirm(L("unlock.wipeTitle", "Wipe user data?"),
+            L("unlock.wipeText",
+                "I confirmed the bootloader unlock on the phone screen. Set the data-wipe flag now?\n\nThis performs a factory reset when the original partitions are restored. Select No to keep the data."),
+            destructive: true);
+        if (!confirmed) return;
+
+        manifest.EraseDataAfterUnlock = true;
+        ToolboxOperations.SaveUnlockManifest(manifest.BackupFolder, manifest);
+        _s.Log.Info("unlock", "Data-wipe flag confirmed by the user.");
+    }
+
+    private ToolboxModel ResolveManifestModel(UnlockBackupManifest manifest)
+    {
+        var model = _s.Models.Find(manifest.Product)
+                    ?? throw new InvalidOperationException(
+                        L("unlock.modelMissing", "The model from the unlock backup was not found in dev.csv."));
+        SelectedModel = model;
+        return model;
+    }
+
+    private async Task RestoreAfterUnlockAsync(UnlockBackupManifest manifest, CancellationToken ct)
+    {
+        MessageBox.Show(
+            L("unlock.restorePrompt",
+                "The bootloader operation is complete. Put the phone into EDL (9008) mode so the original partitions can be restored.\n\nKeep USB connected and do not boot the phone before the restore finishes."),
+            L("unlock.restoreTitle", "Restore original partitions"),
+            MessageBoxButton.OK, MessageBoxImage.Information);
+
+        var model = ResolveManifestModel(manifest);
+        var session = await OpenEdlSessionAsync(model, ct);
+        SetStatus(L("unlock.restoring", "Restoring original partitions..."));
+        await _s.Operations.RestoreUnlockBackupAsync(session, manifest.BackupFolder, manifest, ct);
+        MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
+            L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private async Task ForceRestoreAfterUnlockFailureAsync(UnlockBackupManifest manifest,
+        CancellationToken ct)
+    {
+        var choice = MessageBox.Show(
+            _s.Localization.Format("unlock.recoveryText",
+                "The phone is in an intermediate state. Put it into EDL (9008) mode now, connect USB, and press OK to restore the original partitions.\n\nBackup: {0}\n\nPress Cancel only if you will restore manually. Do not boot the phone.",
+                manifest.BackupFolder),
+            L("unlock.recoveryTitle", "Restore required"),
+            MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.OK);
+        if (choice != MessageBoxResult.OK)
+        {
+            _s.Log.Warn("unlock", "Forced restore was cancelled. Backup: " + manifest.BackupFolder);
+            MessageBox.Show(
+                _s.Localization.Format("unlock.recoveryCancelled",
+                    "Restore was not started. The phone must stay in EDL (9008). Use this folder to restore later:\n\n{0}",
+                    manifest.BackupFolder),
+                L("unlock.recoveryTitle", "Restore required"),
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var model = ResolveManifestModel(manifest);
+        var session = await OpenEdlSessionAsync(model, ct);
+        SetStatus(L("unlock.restoring", "Restoring original partitions..."));
+        await _s.Operations.RestoreUnlockBackupAsync(session, manifest.BackupFolder, manifest, ct);
+        MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
+            L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    public async Task CheckPendingRestoreAsync()
+    {
+        var marker = _s.Operations.GetPendingRestore();
+        if (marker is null) return;
+
+        _s.Log.Warn("unlock", "Pending restore marker found: " + marker.BackupFolder);
+        if (!Directory.Exists(marker.BackupFolder))
+        {
+            MessageBox.Show(
+                _s.Localization.Format("unlock.pendingMissingFolder",
+                    "A previous bootloader unlock was not completed, but its backup folder is missing:\n\n{0}",
+                    marker.BackupFolder),
+                L("unlock.pendingTitle", "Previous unlock not completed"),
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+
+        var manifest = ToolboxOperations.LoadUnlockManifest(marker.BackupFolder);
+        if (manifest is null)
+        {
+            MessageBox.Show(
+                _s.Localization.Format("unlock.pendingMissingManifest",
+                    "A previous bootloader unlock was not completed, but unlock-backup.json is missing from:\n\n{0}",
+                    marker.BackupFolder),
+                L("unlock.pendingTitle", "Previous unlock not completed"),
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+
+        ToolboxModel model;
+        try
+        {
+            model = ResolveManifestModel(manifest);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message + "\n\n" + marker.BackupFolder,
+                L("unlock.pendingTitle", "Previous unlock not completed"),
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+
+        var restore = MessageBox.Show(
+            _s.Localization.Format("unlock.pendingText",
+                "A previous bootloader unlock was not completed. Restore the original partitions from the safety backup now?\n\nBackup: {0}",
+                marker.BackupFolder),
+            L("unlock.pendingTitle", "Previous unlock not completed"),
+            MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes);
+        if (restore != MessageBoxResult.Yes) return;
+
+        await ExecuteAsync(L("unlock.recoveryTitle", "Restore original partitions"), async token =>
+        {
+            var session = await OpenEdlSessionAsync(model, token);
+            SetStatus(L("unlock.restoring", "Restoring original partitions..."));
+            await _s.Operations.RestoreUnlockBackupAsync(session, marker.BackupFolder, manifest, token);
+            MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
+                L("unlock.pendingTitle", "Previous unlock not completed"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+        });
+    }
+
+    public Task RestoreUnlockFolderAsync()
+    {
+        var dialog = new OpenFolderDialog { Title = L("unlock.pickBackup", "Select an unlock safety backup folder") };
+        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        var folder = dialog.FolderName;
+        var manifest = ToolboxOperations.LoadUnlockManifest(folder);
+        if (manifest is null)
+        {
+            MessageBox.Show(L("unlock.noManifest", "This folder does not contain unlock-backup.json."),
+                L("unlock.restoreTitle", "Restore original partitions"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            return Task.CompletedTask;
+        }
+        return ExecuteAsync(L("unlock.restoreTitle", "Restore original partitions"), async ct =>
+        {
+            var model = ResolveManifestModel(manifest);
+            var session = await OpenEdlSessionAsync(model, ct);
+            SetStatus(L("unlock.restoring", "Restoring original partitions..."));
+            await _s.Operations.RestoreUnlockBackupAsync(session, folder, manifest, ct);
+            MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
+                L("unlock.restoreTitle", "Restore original partitions"), MessageBoxButton.OK, MessageBoxImage.Information);
+        });
+    }
+
+    public Task FlashFullPackageAsync() => ExecuteAsync(L("op.fullFlash", "EDL full flash"), async ct =>
+    {
+        var model = RequireModel();
+        if (!HasFlashSource)
+            throw new InvalidOperationException(L("flash.noPackageError", "Select a firmware folder or ZIP package first."));
+        if (!Confirm(L("flash.confirmTitle", "Full EDL flash"),
+                L("flash.confirmText",
+                    "This will overwrite the bootloader, boot and system partitions. All user data will be erased.\n\nUse only a firmware package made for this exact model. Continue?"),
+                destructive: true))
+            return;
+
+        var folder = FlashSource;
+        if (File.Exists(folder) && (folder.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                                    || folder.EndsWith(".7z", StringComparison.OrdinalIgnoreCase)))
+        {
+            SetStatus(L("flash.extracting", "Extracting firmware package..."));
+            folder = await _s.Operations.ExtractFlashPackageAsync(folder, ct);
+        }
+        if (!Directory.Exists(folder))
+            throw new DirectoryNotFoundException(folder);
+
+        // Preflight before the phone is touched: strict file selection, no <erase>,
+        // every referenced image present.
+        var expectedMemory = SelectedMemory == EdlStorage.Auto ? model.StorageType : SelectedMemory;
+        var plan = ToolboxOperations.BuildFlashPlan(folder, expectedMemory, requireAllLuns: true);
+        plan.ValidateForMemory(expectedMemory);
+
+        var session = await OpenEdlSessionAsync(model, ct);
+        await _s.Operations.FlashXmlFolderAsync(session, plan, model.IsAB, ct, CreateProgress());
+        await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+        MessageBox.Show(L("flash.done", "Full flash completed. The phone is rebooting."),
+            L("op.fullFlash", "EDL full flash"), MessageBoxButton.OK, MessageBoxImage.Information);
+    });
+
+    public Task BackupAllAsync() => ExecuteAsync(L("op.backup", "Full EDL backup"), async ct =>
+    {
+        var model = RequireModel();
+        if (!Confirm(L("backup.confirmTitle", "Full EDL backup"),
+                L("backup.confirmText",
+                    "The app will read every partition from the phone and save raw images plus flashable XML files.\n\nThis can take a long time and needs enough free disk space. Keep the phone connected and powered. Continue?"),
+                destructive: false))
+            return;
+        var session = await OpenEdlSessionAsync(model, ct);
+        SetStatus(L("backup.readingSlot", "Reading current slot..."));
+        var slot = await _s.Operations.GetCurrentSlotEdlAsync(session, ct) ?? (Device.Slot is { Length: > 0 } s ? s : "a");
+        var manifest = await _s.Operations.BackupAllAsync(session, model, slot, IncludeUserData, CreateProgress(), ct);
+        MessageBox.Show(
+            L("backup.done", "Backup complete:") + "\n\n" + manifest.Product + "\n" + manifest.BackupFolder,
+            L("op.backup", "Full EDL backup"), MessageBoxButton.OK, MessageBoxImage.Information);
+    });
+
+    public Task RestoreFullBackupAsync()
+    {
+        var dialog = new OpenFolderDialog { Title = L("backup.pickFolder", "Select a full backup folder") };
+        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        var folder = dialog.FolderName;
+        if (!Directory.Exists(folder)) return Task.CompletedTask;
+        return ExecuteAsync(L("backup.restore", "Restore full backup"), async ct =>
+        {
+            var model = RequireModel();
+            if (!Confirm(L("backup.restoreTitle", "Restore full backup"),
+                    L("backup.restoreText",
+                        "Every partition listed in the backup XML files will be written back to the phone. This is destructive.\n\nContinue?"),
+                    destructive: true))
+                return;
+            var session = await OpenEdlSessionAsync(model, ct);
+            if (ToolboxOperations.LoadUnlockManifest(folder) is { } unlock)
+            {
+                await _s.Operations.RestoreUnlockBackupAsync(session, folder, unlock, ct);
+                return;
+            }
+            await _s.Operations.RestoreAllAsync(session, folder, model.IsAB, CreateProgress(), ct);
+            await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+        });
+    }
+
+    public Task LoadPartitionsAsync() => ExecuteAsync(L("op.readGpt", "Read partition table"), async ct =>
+    {
+        var model = RequireModel();
+        var session = await OpenEdlSessionAsync(model, ct);
+        SetStatus(L("partition.reading", "Reading GPT from all LUNs..."));
+        var tables = await _s.Operations.ReadPartitionMapAsync(session, ct, CreateProgress());
+        Partitions.Clear();
+        foreach (var p in tables.SelectMany(t => t.Partitions)
+                     .OrderBy(p => p.Lun).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase))
+            Partitions.Add(p);
+        SelectedPartition = Partitions.FirstOrDefault();
+        PartitionStatus = _s.Localization.Format("partition.loaded", "Loaded {0} partitions.", Partitions.Count);
+        _s.Settings.Current.LastImageFolder = session.WorkDirectory;
+        _s.Settings.Save();
+    });
+
+    public Task ReadSelectedPartitionAsync()
+    {
+        var part = SelectedPartition;
+        if (part is null)
+        {
+            MessageBox.Show(L("partition.selectFirst", "Select a partition first."), L("op.readPartition", "Read partition"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+        var dialog = new SaveFileDialog
+        {
+            Title = L("partition.saveImage", "Save partition image"),
+            Filter = "Raw image (*.img)|*.img|All files (*.*)|*.*",
+            FileName = part.Name + ".img",
+            InitialDirectory = Directory.Exists(BackupFolder) ? BackupFolder : null
+        };
+        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        var file = dialog.FileName;
+        return ExecuteAsync(L("op.readPartition", "Read partition"), async ct =>
+        {
+            var model = RequireModel();
+            var session = await OpenEdlSessionAsync(model, ct);
+            SetStatus(L("partition.readingOne", "Reading ") + part.Name + $" ({part.SizeText})...");
+            await _s.Edl.ReadPartitionAsync(session.Port, session.Memory, part.Name, part.Lun,
+                part.StartSector, part.SectorCount, file, session.WorkDirectory, ct);
+            PartitionStatus = L("partition.readDone", "Saved: ") + file;
+            _s.Log.Success("partition", "Read " + part.Name + " -> " + file);
+        });
+    }
+
+    public Task WriteSelectedPartitionAsync()
+    {
+        var part = SelectedPartition;
+        if (part is null)
+        {
+            MessageBox.Show(L("partition.selectFirst", "Select a partition first."), L("op.writePartition", "Write partition"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+        var dialog = new OpenFileDialog
+        {
+            Title = L("partition.pickImage", "Select an image for ") + part.Name,
+            Filter = "Image files (*.img;*.bin)|*.img;*.bin|All files (*.*)|*.*",
+            InitialDirectory = Directory.Exists(_s.Settings.Current.LastImageFolder ?? "")
+                ? _s.Settings.Current.LastImageFolder : null
+        };
+        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        var file = dialog.FileName;
+        if (!Confirm(L("op.writePartition", "Write partition"),
+                _s.Localization.Format("partition.writeConfirm",
+                    "Write {0} to partition {1}?\n\nLUN: {2}\nOffset: {3}\nSize: {4}\n\nA wrong image can hard-brick the phone.",
+                    file, part.Name, part.Lun, part.StartSector, part.SizeText), destructive: true))
+            return Task.CompletedTask;
+        return ExecuteAsync(L("op.writePartition", "Write partition"), async ct =>
+        {
+            var model = RequireModel();
+            var session = await OpenEdlSessionAsync(model, ct);
+            await _s.Operations.WritePartitionAsync(session, part, file, ct);
+            PartitionStatus = L("partition.writeDone", "Written: ") + part.Name;
+            MessageBox.Show(L("partition.rebootHint", "Partition written. Reboot the phone to apply the change."),
+                L("op.writePartition", "Write partition"), MessageBoxButton.OK, MessageBoxImage.Information);
+        });
+    }
+
+    public Task FlashRecoveryAsync(bool injectIntoBoot) => ExecuteAsync(
+        injectIntoBoot ? L("op.injectRecovery", "Inject TWRP into boot") : L("op.flashRecovery", "Flash recovery"),
+        async ct =>
+        {
+            var model = RequireModel();
+            var dialog = new OpenFileDialog
+            {
+                Title = L("recovery.pick", "Select a TWRP/recovery image"),
+                Filter = "Images (*.img)|*.img|All files (*.*)|*.*",
+                InitialDirectory = Directory.Exists(_s.Settings.Current.LastImageFolder ?? "")
+                    ? _s.Settings.Current.LastImageFolder : null
+            };
+            if (dialog.ShowDialog() != true) return;
+            var image = dialog.FileName;
+            _s.Settings.Current.LastRecoveryImage = image;
+            _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(image);
+            _s.Settings.Save();
+            if (!Confirm(L("recovery.confirmTitle", "Flash recovery"),
+                    L("recovery.confirmText",
+                        "The current boot/recovery partition will be backed up first. The bootloader must be unlocked.\n\nContinue?"),
+                    destructive: true))
+                return;
+            var session = await OpenEdlSessionAsync(model, ct);
+            var slot = await ResolveBootSlotAsync(model, ct, session);
+            await _s.Operations.FlashRecoveryAsync(session, model, slot, image, injectIntoBoot, ct);
+            await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+            MessageBox.Show(L("recovery.done", "Recovery operation completed. Reboot to recovery manually if needed."),
+                L("op.flashRecovery", "Flash recovery"), MessageBoxButton.OK, MessageBoxImage.Information);
+        });
+
+    public Task BootRecoveryFastbootAsync()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = L("recovery.pick", "Select a TWRP/recovery image"),
+            Filter = "Images (*.img)|*.img|All files (*.*)|*.*",
+            InitialDirectory = Directory.Exists(_s.Settings.Current.LastImageFolder ?? "")
+                ? _s.Settings.Current.LastImageFolder : null
+        };
+        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        var image = dialog.FileName;
+        return ExecuteAsync(L("op.bootRecovery", "Temporarily boot recovery"), async ct =>
+        {
+            var serial = await RequireFastbootAsync(ct);
+            await _s.Fastboot.BootAsync(serial, image, ct);
+            MessageBox.Show(L("recovery.booted", "The recovery image was sent. Check the phone screen."),
+                L("op.bootRecovery", "Temporarily boot recovery"), MessageBoxButton.OK, MessageBoxImage.Information);
+        });
+    }
+
+    public void BrowseBootImage()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = L("root.pickBoot", "Select a boot/init_boot image"),
+            Filter = "Images (*.img)|*.img|All files (*.*)|*.*",
+            InitialDirectory = Directory.Exists(_s.Settings.Current.LastImageFolder ?? "")
+                ? _s.Settings.Current.LastImageFolder : null
+        };
+        if (dialog.ShowDialog() != true) return;
+        BootImagePath = dialog.FileName;
+        _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(dialog.FileName);
+        _s.Settings.Save();
+    }
+
+    public void BrowseMagiskApk()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = L("root.pickMagisk", "Select the Magisk APK"),
+            Filter = "Android packages (*.apk)|*.apk|All files (*.*)|*.*",
+            InitialDirectory = File.Exists(MagiskApkPath) ? Path.GetDirectoryName(MagiskApkPath) : null
+        };
+        if (dialog.ShowDialog() != true) return;
+        MagiskApkPath = dialog.FileName;
+        _s.Settings.Current.MagiskApk = dialog.FileName;
+        _s.Settings.Save();
+    }
+
+    public void BrowseFlashSource()
+    {
+        var dialog = new OpenFolderDialog { Title = L("flash.pickFolder", "Select a firmware folder") };
+        if (dialog.ShowDialog() == true)
+        {
+            FlashSource = dialog.FolderName;
+            return;
+        }
+        var file = new OpenFileDialog
+        {
+            Title = L("flash.pickZip", "Select a firmware ZIP/7z"),
+            Filter = "Firmware packages (*.zip;*.7z)|*.zip;*.7z|All files (*.*)|*.*"
+        };
+        if (file.ShowDialog() == true) FlashSource = file.FileName;
+    }
+
+    public Task ReadBootViaAdbAsync()
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = L("root.saveBoot", "Save boot image"),
+            Filter = "Raw image (*.img)|*.img",
+            FileName = (SelectedModel?.BootPartition ?? "boot") + ".img",
+            InitialDirectory = Directory.Exists(BackupFolder) ? BackupFolder : null
+        };
+        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        var output = dialog.FileName;
+        return ExecuteAsync(L("root.readBoot", "Read boot image"), async ct =>
+        {
+            var model = RequireModel();
+            if (!Device.IsAdb)
+                throw new InvalidOperationException(L("root.needAdb", "Connect the phone in Android with USB debugging enabled."));
+            var slot = await _s.Adb.GetSlotAsync(Device.Serial, ct) ?? Slot;
+            if (model.IsAB && slot is not ("a" or "b"))
+                throw new InvalidOperationException(L("unlock.slotUnknown",
+                    "Could not determine the active slot. Refusing to read the boot partition."));
+            var partition = model.BootPartition + (model.IsAB ? "_" + slot : "");
+            SetStatus(L("root.readingBoot", "Reading ") + partition + " via ADB (root required)...");
+            await _s.Adb.ReadPartitionToFileAsync(Device.Serial, partition, output, ct);
+            BootImagePath = output;
+            _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(output);
+            _s.Settings.Save();
+        });
+    }
+
+    public Task ReadBootViaEdlAsync()
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = L("root.saveBoot", "Save boot image"),
+            Filter = "Raw image (*.img)|*.img",
+            FileName = (SelectedModel?.BootPartition ?? "boot") + "_edl.img",
+            InitialDirectory = Directory.Exists(BackupFolder) ? BackupFolder : null
+        };
+        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        var output = dialog.FileName;
+        return ExecuteAsync(L("root.readBoot", "Read boot image"), async ct =>
+        {
+            var model = RequireModel();
+            var session = await OpenEdlSessionAsync(model, ct);
+            var tables = await _s.Operations.ReadPartitionMapAsync(session, ct);
+            var slot = string.IsNullOrWhiteSpace(Device.Slot) ? Slot : Device.Slot;
+            var boot = ToolboxOperations.FindPartition(tables,
+                           model.BootPartition + "_" + slot, model.BootPartition)
+                       ?? ToolboxOperations.FindPartition(tables, model.BootPartition)
+                       ?? throw new InvalidOperationException(L("root.noBoot", "Boot partition not found."));
+            await _s.Edl.ReadPartitionAsync(session.Port, session.Memory, boot.Name, boot.Lun,
+                boot.StartSector, boot.SectorCount, output, session.WorkDirectory, ct);
+            BootImagePath = output;
+            _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(output);
+            _s.Settings.Save();
+        });
+    }
+
+    private async Task<bool> IsLegacySarDeviceAsync(CancellationToken ct)
+    {
+        if (!Device.IsAdb)
+        {
+            _s.Log.Info("magisk",
+                "No ADB device connected. The legacy-SAR kernel patch is disabled (conservative default).");
+            return false;
+        }
+
+        try
+        {
+            var sdk = (await _s.Adb.GetPropAsync(Device.Serial, "ro.build.version.sdk", ct)).Trim();
+            var systemRoot = (await _s.Adb.GetPropAsync(Device.Serial, "ro.build.system_root_image", ct)).Trim();
+            var dynamicPartitions = (await _s.Adb.GetPropAsync(Device.Serial, "ro.boot.dynamic_partitions", ct)).Trim();
+
+            // Matches Magisk's legacy-SAR definition closely enough for an offline patcher:
+            // Android 9 system-as-root without dynamic partitions. Anything newer keeps the
+            // original skip_initramfs string and is never hex-patched here.
+            var legacy = sdk == "28"
+                         && systemRoot.Equals("true", StringComparison.OrdinalIgnoreCase)
+                         && !dynamicPartitions.Equals("true", StringComparison.OrdinalIgnoreCase);
+            _s.Log.Info("magisk",
+                $"Legacy SAR detection: sdk={sdk}, system_root_image={systemRoot}, " +
+                $"dynamic_partitions={dynamicPartitions} -> {legacy}");
+            return legacy;
+        }
+        catch (Exception ex)
+        {
+            _s.Log.Warn("magisk",
+                "Could not query legacy-SAR properties; keeping the kernel unchanged. " + ex.Message);
+            return false;
+        }
+    }
+
+    public Task PatchBootAsync() => ExecuteAsync(L("op.patchBoot", "Patch boot with Magisk"), async ct =>
+    {
+        var model = RequireModel();
+        if (!File.Exists(BootImagePath))
+            throw new InvalidOperationException(L("root.needBoot", "Select a boot image first."));
+        if (!File.Exists(MagiskApkPath))
+            throw new InvalidOperationException(L("root.needMagisk", "Select the Magisk APK first."));
+        var folder = Directory.Exists(BackupFolder) ? BackupFolder : _s.Paths.BackupRoot;
+        var output = Path.Combine(folder, $"{model.Product}_{model.BootPartition}_magisk_{DateTime.Now:yyyyMMdd_HHmmss}.img");
+        var legacySar = await IsLegacySarDeviceAsync(ct);
+        PatchedBootPath = await _s.Magisk.PatchBootAsync(BootImagePath, MagiskApkPath, output,
+            legacySar: legacySar, ct: ct);
+        SetStatus(L("root.patched", "Patched image created: ") + output);
+        MessageBox.Show(L("root.patchedHint",
+                "The patched image is ready. Flash it to the boot/init_boot partition using fastboot, EDL, or ADB root."),
+            L("op.patchBoot", "Patch boot with Magisk"), MessageBoxButton.OK, MessageBoxImage.Information);
+    });
+
+    public Task FlashPatchedBootAsync(string method) => ExecuteAsync(
+        L("op.flashBoot", "Flash patched boot"), async ct =>
+        {
+            var model = RequireModel();
+            if (!File.Exists(PatchedBootPath))
+                throw new InvalidOperationException(L("root.needPatched", "Patch a boot image first."));
+            var slot = await ResolveBootSlotAsync(model, ct);
+            var partition = model.BootPartition + (model.IsAB ? "_" + slot : "");
+            if (!Confirm(L("root.flashConfirmTitle", "Flash patched boot"),
+                    _s.Localization.Format("root.flashConfirm",
+                        "Flash {0} to the {1} partition?\n\nA wrong boot image can prevent the phone from booting. The original image should be backed up.",
+                        Path.GetFileName(PatchedBootPath), partition), destructive: true))
+                return;
+
+            switch (method)
+            {
+                case "fastboot":
+                {
+                    var serial = await RequireFastbootAsync(ct);
+                    await _s.Fastboot.FlashAsync(serial, partition, PatchedBootPath, ct);
+                    break;
+                }
+                case "adb":
+                {
+                    if (!Device.IsAdb)
+                        throw new InvalidOperationException(L("root.needAdb", "Connect the phone in Android with USB debugging enabled."));
+                    await _s.Adb.WritePartitionFromFileAsync(Device.Serial, partition, PatchedBootPath, ct);
+                    break;
+                }
+                default:
+                {
+                    var session = await OpenEdlSessionAsync(model, ct);
+                    await _s.Operations.FlashBootAsync(session, model, PatchedBootPath, slot, ct);
+                    await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+                    break;
+                }
+            }
+            MessageBox.Show(L("root.flashDone", "The boot image was flashed. Reboot the phone to start Magisk."),
+                L("op.flashBoot", "Flash patched boot"), MessageBoxButton.OK, MessageBoxImage.Information);
+        });
+
+    private async Task<string> ResolveBootSlotAsync(ToolboxModel model, CancellationToken ct,
+        EdlSession? edlSession = null)
+    {
+        if (!model.IsAB) return "";
+        var known = !string.IsNullOrWhiteSpace(Device.Slot) ? Device.Slot : Slot;
+        if (known is "a" or "b")
+        {
+            Slot = known;
+            return known;
+        }
+        if (Device.IsAdb)
+        {
+            var fromAdb = await _s.Adb.GetSlotAsync(Device.Serial, ct);
+            if (fromAdb is "a" or "b")
+            {
+                Slot = fromAdb;
+                return fromAdb;
+            }
+        }
+        if (Device.FastbootSlot is "a" or "b")
+        {
+            Slot = Device.FastbootSlot;
+            return Device.FastbootSlot;
+        }
+        if (edlSession is not null)
+        {
+            var fromEdl = await _s.Operations.GetCurrentSlotEdlAsync(edlSession, ct);
+            if (fromEdl is "a" or "b")
+            {
+                Slot = fromEdl;
+                return fromEdl;
+            }
+        }
+        throw new InvalidOperationException(L("unlock.slotUnknown",
+            "Could not determine the active slot. Refusing to write a boot/recovery partition."));
+    }
+
+    public Task InstallMagiskApkAsync() => ExecuteAsync(L("op.installMagisk", "Install Magisk APK"), async ct =>
+    {
+        if (!Device.IsAdb)
+            throw new InvalidOperationException(L("root.needAdb", "Connect the phone in Android with USB debugging enabled."));
+        if (!File.Exists(MagiskApkPath))
+            throw new FileNotFoundException("Magisk APK not found", MagiskApkPath);
+        var result = await _s.Process.RunAsync(_s.Paths.Tool("adb.exe"),
+            ["-s", Device.Serial, "install", "-r", MagiskApkPath], source: "adb-install",
+            timeout: TimeSpan.FromMinutes(5), cancellationToken: ct);
+        if (!result.Success)
+            throw new InvalidOperationException("ADB install failed.\n" + result.Combined);
+        MessageBox.Show(L("root.magiskInstalled",
+                "Magisk was installed. Open the app and complete the additional setup."),
+            L("op.installMagisk", "Install Magisk APK"), MessageBoxButton.OK, MessageBoxImage.Information);
+    });
+
+    public Task DetectSlotAsync() => ExecuteAsync(L("op.detectSlot", "Detect current slot"), async ct =>
+    {
+        var snapshot = await _s.Detector.DetectAsync(ct);
+        Device = snapshot;
+        string? slot = null;
+        if (snapshot.IsAdb) slot = await _s.Adb.GetSlotAsync(snapshot.Serial, ct) ?? snapshot.Slot;
+        else if (snapshot.IsFastboot) slot = snapshot.FastbootSlot;
+        else if (snapshot.Mode == DeviceMode.Edl)
+        {
+            var model = RequireModel();
+            var session = await OpenEdlSessionAsync(model, ct);
+            slot = await _s.Operations.GetCurrentSlotEdlAsync(session, ct);
+        }
+        else if (!string.IsNullOrWhiteSpace(snapshot.Slot)) slot = snapshot.Slot;
+
+        if (string.IsNullOrWhiteSpace(slot))
+            throw new InvalidOperationException(L("slot.notDetected", "Could not determine the active slot."));
+        Slot = slot;
+        TargetSlot = slot;
+        SetStatus(L("slot.detected", "Active slot: ") + slot);
+    });
+
+    public Task ApplySlotAsync() => ExecuteAsync(L("op.setSlot", "Switch active slot"), async ct =>
+    {
+        var target = TargetSlot;
+        if (target is not ("a" or "b"))
+            throw new InvalidOperationException(L("slot.pickTarget", "Select slot A or B."));
+        if (!Confirm(L("op.setSlot", "Switch active slot"),
+                _s.Localization.Format("slot.confirm", "Make slot {0} the active boot slot?", target),
+                destructive: false))
+            return;
+
+        var snapshot = await _s.Detector.DetectAsync(ct);
+        Device = snapshot;
+        if (snapshot.IsFastboot)
+        {
+            await _s.Fastboot.SetActiveAsync(snapshot.Serial, target, ct);
+        }
+        else if (snapshot.IsAdb)
+        {
+            if (!await _s.Adb.IsRootAsync(snapshot.Serial, ct))
+                throw new InvalidOperationException(L("slot.needRoot",
+                    "Root access is required to change the slot from Android. Use fastboot or EDL instead."));
+            var bootctl = _s.Paths.Tool("bootctl");
+            var remote = "/data/local/tmp/bootctl";
+            await _s.Adb.PushAsync(snapshot.Serial, bootctl, remote, ct);
+            var value = target == "a" ? 0 : 1;
+            var result = await _s.Adb.ShellAsync(snapshot.Serial,
+                $"su -c \"chmod 755 {remote} && {remote} set-active-boot-slot {value}\"", ct,
+                TimeSpan.FromSeconds(30));
+            if (!result.Success)
+                throw new InvalidOperationException("bootctl failed.\n" + result.Combined);
+            await _s.Adb.RebootAsync(snapshot.Serial, "", ct);
+        }
+        else if (snapshot.Mode == DeviceMode.Edl)
+        {
+            var model = RequireModel();
+            var session = await OpenEdlSessionAsync(model, ct);
+            await _s.Operations.SetSlotEdlAsync(session, target, ct);
+            await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+        }
+        else
+        {
+            throw new InvalidOperationException(L("slot.needMode",
+                "Connect the phone in Android, fastboot, or EDL mode to switch slots."));
+        }
+        Slot = target;
+        SetStatus(_s.Localization.Format("slot.done", "Active slot set to {0}.", target));
+    });
+
+    public Task EnableDiagAsync() => ExecuteAsync(L("op.enableDiag", "Enable diagnostic mode"), async ct =>
+    {
+        if (!Device.IsAdb)
+            throw new InvalidOperationException(L("qcn.needAdb", "Connect the phone in Android with USB debugging enabled first."));
+        if (!await _s.Adb.IsRootAsync(Device.Serial, ct))
+            throw new InvalidOperationException(L("qcn.needRoot",
+                "Root access is required to switch the USB mode to diagnostic. Grant root to ADB shell."));
+        SetStatus(L("qcn.enabling", "Switching USB to diagnostic mode..."));
+        await _s.Adb.ShellAsync(Device.Serial, "su -c 'setprop sys.usb.config diag,adb'", ct,
+            TimeSpan.FromSeconds(30));
+        for (var i = 0; i < 20; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var port = _s.Detector.GetPorts().FirstOrDefault(p => p.IsDiag);
+            if (port is not null)
+            {
+                SelectedPort = port;
+                SetStatus(L("qcn.diagReady", "Diagnostic port: ") + port.Name);
+                return;
+            }
+            await Task.Delay(1000, ct);
+        }
+        throw new TimeoutException(L("qcn.diagTimeout",
+            "The diagnostic port did not appear. Reconnect USB and check the Qualcomm driver."));
+    });
+
+    public Task QcnBackupAsync()
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = L("qcn.save", "Save QCN backup"),
+            Filter = "QCN backup (*.qcn)|*.qcn|All files (*.*)|*.*",
+            FileName = $"qcn_{DateTime.Now:yyyyMMdd_HHmmss}.qcn",
+            InitialDirectory = Directory.Exists(BackupFolder) ? BackupFolder : null
+        };
+        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        var file = dialog.FileName;
+        return ExecuteAsync(L("op.qcnBackup", "QCN backup"), async ct =>
+        {
+            var port = RequireDiagPort();
+            await _s.Qcn.BackupAsync(port, file, ct);
+            _s.Settings.Current.LastQcnFolder = Path.GetDirectoryName(file);
+            _s.Settings.Save();
+        });
+    }
+
+    public Task QcnRestoreAsync()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = L("qcn.open", "Select a QCN backup"),
+            Filter = "QCN backup (*.qcn)|*.qcn|All files (*.*)|*.*",
+            InitialDirectory = Directory.Exists(_s.Settings.Current.LastQcnFolder ?? "")
+                ? _s.Settings.Current.LastQcnFolder : null
+        };
+        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        var file = dialog.FileName;
+        if (!Confirm(L("qcn.restoreTitle", "Restore QCN"),
+                L("qcn.restoreText",
+                    "Writing QCN data changes modem calibration and IMEI-related settings. Use only a backup from this exact phone.\n\nContinue?"),
+                destructive: true))
+            return Task.CompletedTask;
+        return ExecuteAsync(L("op.qcnRestore", "QCN restore"), async ct =>
+        {
+            var port = RequireDiagPort();
+            await _s.Qcn.RestoreAsync(port, file, ct);
+        });
+    }
+
+    public Task RebootDeviceAsync(string target) => ExecuteAsync(
+        _s.Localization.Format("op.reboot", "Reboot: {0}", target), async ct =>
+        {
+            var snapshot = await _s.Detector.DetectAsync(ct);
+            Device = snapshot;
+            if (snapshot.IsAdb)
+            {
+                var adbTarget = target switch
+                {
+                    "system" => "",
+                    "recovery" => "recovery",
+                    "bootloader" => "bootloader",
+                    "fastbootd" => "fastboot",
+                    "edl" => "edl",
+                    "poweroff" => "-p",
+                    _ => ""
+                };
+                await _s.Adb.RebootAsync(snapshot.Serial, adbTarget, ct);
+                return;
+            }
+            if (snapshot.IsFastboot)
+            {
+                switch (target)
+                {
+                    case "recovery":
+                        await _s.Fastboot.RunAsyncOemRebootRecoveryAsync(snapshot.Serial, ct);
+                        break;
+                    case "edl":
+                        await _s.Fastboot.RebootEdlAsync(snapshot.Serial, ct);
+                        break;
+                    case "fastbootd":
+                        await _s.Fastboot.RebootFastbootdAsync(snapshot.Serial, ct);
+                        break;
+                    case "bootloader":
+                        await _s.Fastboot.RebootBootloaderAsync(snapshot.Serial, ct);
+                        break;
+                    default:
+                        await _s.Fastboot.RebootAsync(snapshot.Serial, "", ct);
+                        break;
+                }
+                return;
+            }
+            if (snapshot.Mode == DeviceMode.Edl)
+            {
+                var model = RequireModel();
+                var session = await OpenEdlSessionAsync(model, ct);
+                if (target is "recovery" or "fastbootd")
+                {
+                    var image = Path.Combine(_s.Paths.AndroidDirectory,
+                        target == "recovery" ? "misc_torecovery.img" : "misc_tofastbootd.img");
+                    var tables = await _s.Operations.ReadPartitionMapAsync(session, ct);
+                    var misc = ToolboxOperations.FindPartition(tables, "misc")
+                               ?? throw new InvalidOperationException("misc partition not found.");
+                    await _s.Operations.WritePartitionAsync(session, misc, image, ct);
+                    await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+                    return;
+                }
+                if (target == "poweroff")
+                {
+                    await _s.Edl.SendPowerAsync(session.Port, session.Memory, "off", session.WorkDirectory, ct);
+                    return;
+                }
+                if (target == "edl")
+                {
+                    await _s.Edl.RebootToEdlAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+                    return;
+                }
+                await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+                return;
+            }
+            throw new InvalidOperationException(L("reboot.needDevice",
+                "No phone is connected. Connect it in Android, fastboot, or EDL mode."));
+        });
+
+    public Task ClearFrpAsync() => ExecuteAsync(L("op.clearFrp", "Clear FRP"), async ct =>
+    {
+        var model = RequireModel();
+        if (!Confirm(L("tools.clearFrpTitle", "Clear FRP"),
+                L("tools.clearFrpText",
+                    "The FRP partition will be overwritten with an empty image. This is only for a phone you own. A backup is created first.\n\nContinue?"),
+                destructive: true))
+            return;
+        var session = await OpenEdlSessionAsync(model, ct);
+        await _s.Operations.ClearFrpAsync(session, ct);
+        await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+    });
+
+    public Task ClearEfispAsync() => ExecuteAsync(L("op.clearEfisp", "Clear efisp"), async ct =>
+    {
+        var model = RequireModel();
+        if (!Confirm(L("tools.clearEfispTitle", "Clear efisp"),
+                L("tools.clearEfispText",
+                    "The efisp partition will be overwritten with an empty image. A backup is created first.\n\nContinue?"),
+                destructive: true))
+            return;
+        var session = await OpenEdlSessionAsync(model, ct);
+        await _s.Operations.ClearEfispAsync(session, ct);
+        await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+    });
+
+    public Task WipeDataFlagAsync() => ExecuteAsync(L("op.wipeData", "Set data-wipe flag"), async ct =>
+    {
+        var model = RequireModel();
+        if (!Confirm(L("tools.wipeTitle", "Factory reset"),
+                L("tools.wipeText",
+                    "The app will write the misc data-wipe flag. The phone will factory-reset on the next boot.\n\nContinue?"),
+                destructive: true))
+            return;
+        var session = await OpenEdlSessionAsync(model, ct);
+        await _s.Operations.ApplyWipeDataFlagAsync(session, ct);
+        await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+    });
+
+    public Task SendFirehoseAsync() => ExecuteAsync(L("op.sendFirehose", "Send firehose programmer"), async ct =>
+    {
+        var model = RequireModel();
+        var port = RequireEdlPort();
+        await _s.Operations.SendProgrammerOnlyAsync(model, port, ct);
+        SetStatus(L("tools.firehoseSent", "Programmer sent. The device is in Firehose mode; configure it with a partition operation."));
+    });
+
+    public Task ScrcpyAsync() => ExecuteAsync(L("op.scrcpy", "Start scrcpy"), async ct =>
+    {
+        if (!Device.IsAdb)
+            throw new InvalidOperationException(L("scrcpy.needAdb",
+                "Connect the phone in Android mode with USB debugging enabled."));
+        await _s.Scrcpy.LaunchAsync(Device.Serial, "ZTE Toolbox · " + (SelectedModel?.ShortName ?? Device.DisplayModel), ct);
+    });
+
+    public Task InstallDriverAsync() => ExecuteAsync(L("op.installDriver", "Install QDLoader driver"), async ct =>
+    {
+        if (!Confirm(L("driver.confirmTitle", "Install Qualcomm QDLoader driver"),
+                L("driver.confirmText",
+                    "The included driver is test-signed. Windows may require test signing to be enabled and Secure Boot to be disabled.\n\nThe test certificate will be added to the trusted root and trusted publisher stores, and the driver will be installed with pnputil.\n\nContinue?"),
+                destructive: false))
+            return;
+        var ok = await _s.Drivers.InstallQualcommDriverAsync(ct);
+        await RefreshDriverStatusAsync();
+        if (!ok)
+            throw new InvalidOperationException(L("driver.installFailed",
+                "Driver installation failed. Check the log, then try the bundled 64-bit installer."));
+        MessageBox.Show(L("driver.installed",
+                "The driver was installed. Reconnect the phone in EDL mode and check Device Manager."),
+            L("op.installDriver", "Install QDLoader driver"), MessageBoxButton.OK, MessageBoxImage.Information);
+    });
+
+    public Task SetTestSigningAsync(bool enabled) => ExecuteAsync(
+        enabled ? L("op.enableTestSigning", "Enable test signing") : L("op.disableTestSigning", "Disable test signing"),
+        async ct =>
+        {
+            if (enabled && SecureBootEnabled)
+                MessageBox.Show(L("driver.secureBootWarning",
+                        "Secure Boot is enabled. Test signing may not activate until Secure Boot is disabled in the UEFI/BIOS setup."),
+                    L("op.enableTestSigning", "Enable test signing"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            if (!Confirm(enabled ? L("driver.testSigningConfirm", "Enable Windows test signing and reboot later?")
+                    : L("driver.testSigningDisableConfirm", "Disable Windows test signing and reboot later?"),
+                    L("driver.testSigningText",
+                        "This changes the Windows boot configuration with bcdedit. A reboot is required. You can turn it off again after installing the driver."),
+                    destructive: false))
+                return;
+            await _s.Drivers.SetTestSigningAsync(enabled, ct);
+            await RefreshDriverStatusAsync();
+        });
+
+    public async Task RefreshDriverStatusAsync()
+    {
+        try
+        {
+            TestSigningEnabled = await _s.Drivers.IsTestSigningEnabledAsync();
+            SecureBootEnabled = _s.Drivers.IsSecureBootEnabled;
+            DriverServiceState = await _s.Drivers.GetDriverServiceStateAsync();
+        }
+        catch (Exception ex)
+        {
+            _s.Log.Trace("driver", "Status query failed: " + ex.Message);
+        }
+    }
+
+    public void OpenDriverInstaller(bool x64)
+    {
+        try { _s.Drivers.OpenInstaller(x64); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, L("op.installDriver", "Install QDLoader driver"),
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    public Task RestartComputerAsync()
+    {
+        if (!Confirm(L("driver.rebootTitle", "Restart Windows"),
+                L("driver.rebootText", "Windows will restart in 10 seconds to apply the driver/test-signing change. Save your work first."),
+                destructive: false))
+            return Task.CompletedTask;
+        _s.Drivers.RestartComputer(10);
+        return Task.CompletedTask;
+    }
+
+    public void BrowseBackupFolder()
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = L("settings.pickBackup", "Select the backup folder"),
+            InitialDirectory = Directory.Exists(BackupFolder) ? BackupFolder : null
+        };
+        if (dialog.ShowDialog() == true)
+            BackupFolder = dialog.FolderName;
+    }
+
+    public void OpenFolder(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            Directory.CreateDirectory(path);
+            Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "ZTE Toolbox", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    public void OpenBackupFolder() => OpenFolder(BackupFolder);
+    public void OpenLogFolder() => OpenFolder(_s.Log.LogDirectory);
+    public void OpenPayloadFolder() => OpenFolder(_s.Paths.Root);
+    public void OpenSettingsFile()
+    {
+        try { Process.Start(new ProcessStartInfo { FileName = _s.Settings.SettingsFile, UseShellExecute = true }); }
+        catch (Exception ex) { MessageBox.Show(ex.Message); }
+    }
+
+    public void ClearLog()
+    {
+        _s.Log.Clear();
+        _s.Log.Info("app", "Log view cleared.");
+    }
+
+    public void CopyLogToClipboard()
+    {
+        try
+        {
+            var text = string.Join(Environment.NewLine, Logs.Select(e => e.ToString()));
+            System.Windows.Clipboard.SetText(text);
+            SetStatus(L("logs.copied", "Log copied to the clipboard."));
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message);
+        }
+    }
+
+    private bool Confirm(string title, string message, bool destructive = false)
+    {
+        var result = MessageBox.Show(message, title,
+            MessageBoxButton.YesNo, destructive ? MessageBoxImage.Warning : MessageBoxImage.Question,
+            MessageBoxResult.No);
+        return result == MessageBoxResult.Yes;
+    }
+
+    private string L(string key, string fallback)
+    {
+        var value = _s.Localization[key];
+        return value.Equals(key, StringComparison.Ordinal) ? fallback : value;
+    }
+}
