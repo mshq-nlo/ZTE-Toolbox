@@ -14,7 +14,21 @@ public static class EdlStorage
     public const string Emmc = "emmc";
     public const string Spinor = "spinor";
 
-    public static int SectorSize(string memory) => memory.Equals(Emmc, StringComparison.OrdinalIgnoreCase) ? 512 : 4096;
+    /// <summary>
+    /// Sector size is only defined for storage types whose Firehose/GPT semantics
+    /// have been verified. Unknown, auto and SPI NOR must never silently become 4096.
+    /// </summary>
+    public static int SectorSize(string memory) => Normalize(memory) switch
+    {
+        Ufs => 4096,
+        Emmc => 512,
+        _ => throw new NotSupportedException(
+            $"Storage type '{memory}' is not supported for sector arithmetic. " +
+            "Select UFS or eMMC; SPI NOR has no verified GPT layout.")
+    };
+
+    public static bool IsSupported(string memory) =>
+        Normalize(memory) is Ufs or Emmc;
 
     public static string Normalize(string? memory)
     {
@@ -48,31 +62,48 @@ public sealed class EdlService
         await SendProgrammerAsync(port, programmerPath, ct);
 
         var memory = EdlStorage.Normalize(requestedMemory);
-        if (memory != EdlStorage.Auto)
+        if (memory == EdlStorage.Spinor)
+            throw new NotSupportedException(
+                "SPI NOR is not supported: its Firehose semantics and GPT layout have not been verified.");
+        if (memory == EdlStorage.Auto)
         {
-            await TryConfigureAsync(port, memory, configurePlan, workDir, ct);
-            return memory;
-        }
-
-        foreach (var candidate in new[] { EdlStorage.Ufs, EdlStorage.Emmc, EdlStorage.Spinor })
-        {
-            ct.ThrowIfCancellationRequested();
-            try
+            foreach (var candidate in new[] { EdlStorage.Ufs, EdlStorage.Emmc })
             {
-                await TryConfigureAsync(port, candidate, configurePlan, workDir, ct);
-                if (await ProbeMemoryAsync(port, candidate, workDir, ct))
+                ct.ThrowIfCancellationRequested();
+                try
                 {
-                    _log.Success("edl", $"Storage detected as {candidate}");
-                    return candidate;
+                    var configureAccepted = await TryConfigureAsync(port, candidate, configurePlan, workDir, ct);
+                    var probeValidated = await ProbeMemoryAsync(port, candidate, workDir, ct);
+                    if (probeValidated)
+                    {
+                        _log.Success("edl",
+                            $"Storage detected as {candidate} (configure ACK: {configureAccepted}, GPT probe: valid)");
+                        return candidate;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _log.Trace("edl", $"Probe {candidate} failed: {ex.Message}");
                 }
             }
-            catch (Exception ex)
-            {
-                _log.Trace("edl", $"Probe {candidate} failed: {ex.Message}");
-            }
+
+            throw new InvalidOperationException(
+                "Unable to detect UFS/eMMC storage: the read-only GPT probe failed. " +
+                "Re-enter 9008 mode and try again, or select the storage type manually.");
         }
 
-        throw new InvalidOperationException("Unable to detect UFS/eMMC storage. Send the programmer again and select the storage type manually.");
+        var accepted = await TryConfigureAsync(port, memory, configurePlan, workDir, ct);
+        var storageValidated = await ProbeMemoryAsync(port, memory, workDir, ct);
+        if (!storageValidated)
+            throw new InvalidOperationException(
+                $"The {memory} storage probe failed: Firehose did not return a valid GPT. " +
+                "The session is not ready for reads or writes.");
+        if (!accepted)
+            _log.Warn("edl",
+                $"{memory} configure was not acknowledged, but the read-only GPT probe succeeded. " +
+                "Continuing with the verified storage geometry.");
+        _log.Success("edl", $"{memory} storage confirmed by GPT probe.");
+        return memory;
     }
 
     public async Task SendProgrammerAsync(int port, string programmerPath, CancellationToken ct)
@@ -111,12 +142,19 @@ public sealed class EdlService
         var accepted = text.Contains("File transferred successfully", StringComparison.OrdinalIgnoreCase)
                        || text.Contains("Successfully uploaded all images", StringComparison.OrdinalIgnoreCase)
                        || text.Contains("[portstatus]firehose", StringComparison.OrdinalIgnoreCase);
+        if (!result.Success)
+            throw new InvalidOperationException(
+                $"Sahara programmer upload failed (exit {result.ExitCode}" +
+                (result.TimedOut ? ", timeout" : "") + (result.Cancelled ? ", cancelled" : "") +
+                "). Re-enter 9008 mode and try again.\n" + text);
         if (!accepted)
-            throw new InvalidOperationException("Sahara programmer upload failed. Re-enter 9008 mode and try again.\n" + text);
+            throw new InvalidOperationException(
+                "Sahara programmer upload did not report a Firehose handoff. " +
+                "Re-enter 9008 mode and try again.\n" + text);
         _log.Success("edl", "Programmer accepted; device is in Firehose mode.");
     }
 
-    private async Task TryConfigureAsync(int port, string memory, string plan, string workDir, CancellationToken ct)
+    private async Task<bool> TryConfigureAsync(int port, string memory, string plan, string workDir, CancellationToken ct)
     {
         Directory.CreateDirectory(workDir);
         var trace = Path.Combine(workDir, "port_trace.txt");
@@ -140,8 +178,12 @@ public sealed class EdlService
                 ["-p", "COM" + port, "-m", "xml", "-f", xml], workingDirectory: workDir,
                 source: "edl-config", timeout: TimeSpan.FromMinutes(2), cancellationToken: ct);
             if (!zte.Success)
-                _log.Warn("edl", "ZTE configure helper returned an error; continuing with a read probe.");
-            return;
+            {
+                _log.Warn("edl",
+                    $"ZTE configure helper failed (exit {zte.ExitCode}); the GPT probe must prove storage access.");
+                return false;
+            }
+            return true;
         }
 
         var result = await _process.RunAsync(_paths.Tool("fh_loader.exe"),
@@ -160,10 +202,12 @@ public sealed class EdlService
                 cancellationToken: ct);
         }
 
-        if (TraceAccepted(trace))
+        var accepted = TraceAccepted(trace);
+        if (accepted)
             _log.Success("edl", $"{memory} configure accepted.");
         else
-            _log.Warn("edl", $"{memory} configure was not confirmed. A read probe will verify access.");
+            _log.Warn("edl", $"{memory} configure was not confirmed. A read-only GPT probe must verify access.");
+        return accepted;
     }
 
     private static bool TraceAccepted(string traceFile)
@@ -181,17 +225,24 @@ public sealed class EdlService
 
     public async Task<bool> ProbeMemoryAsync(int port, string memory, string workDir, CancellationToken ct)
     {
+        if (!EdlStorage.IsSupported(memory)) return false;
+        var sectorSize = EdlStorage.SectorSize(memory);
         var expectedSectors = memory.Equals(EdlStorage.Emmc, StringComparison.OrdinalIgnoreCase) ? 34 : 6;
-        var expectedBytes = expectedSectors * EdlStorage.SectorSize(memory);
         var probe = Path.Combine(workDir, $"probe_{memory}.bin");
-        try { if (File.Exists(probe)) File.Delete(probe); } catch { }
         try
         {
             await ReadSectorsAsync(port, memory, 0, 0, expectedSectors, probe, workDir, ct);
-            return File.Exists(probe) && new FileInfo(probe).Length == expectedBytes;
+            var data = await File.ReadAllBytesAsync(probe, ct);
+            var validation = GptParser.ValidateCrc(data, sectorSize);
+            if (validation.HeaderCrcValid && validation.EntriesValid) return true;
+            _log.Warn("edl",
+                $"{memory} probe returned bytes but not a valid GPT " +
+                $"(header CRC {validation.HeaderCrcValid}, entries CRC {validation.EntriesValid}).");
+            return false;
         }
-        catch
+        catch (Exception ex)
         {
+            _log.Trace("edl", $"Storage probe for {memory} failed: {ex.Message}");
             return false;
         }
     }
@@ -208,40 +259,65 @@ public sealed class EdlService
         string outputFile, string workDir, CancellationToken ct)
     {
         if (sectors <= 0) throw new ArgumentOutOfRangeException(nameof(sectors), "Sector count must be positive.");
-        Directory.CreateDirectory(Path.GetDirectoryName(outputFile)!);
-        var expectedBytes = checked((long)sectors * EdlStorage.SectorSize(memory));
-        var temp = Path.Combine(workDir, $"read_{Guid.NewGuid():N}.xml");
-        var fileName = Path.GetFileName(outputFile);
+        var sectorSize = EdlStorage.SectorSize(memory);
+        var finalPath = Path.GetFullPath(outputFile);
+        var directory = Path.GetDirectoryName(finalPath)
+                        ?? throw new InvalidOperationException("EDL read output has no directory.");
+        Directory.CreateDirectory(directory);
+        var expectedBytes = checked((long)sectors * sectorSize);
+
+        // Never read into the caller's path: a failed fh_loader run must not leave
+        // an old file that could be mistaken for a fresh result.
+        var token = Guid.NewGuid().ToString("N");
+        var tempName = Path.GetFileNameWithoutExtension(finalPath) + $".tmp-{token}.bin";
+        var tempPath = Path.Combine(directory, tempName);
+        var xmlPath = Path.Combine(workDir, $"read_{token}.xml");
         var data = new XElement("data",
             new XElement("program",
-                new XAttribute("SECTOR_SIZE_IN_BYTES", EdlStorage.SectorSize(memory)),
-                new XAttribute("filename", fileName),
+                new XAttribute("SECTOR_SIZE_IN_BYTES", sectorSize),
+                new XAttribute("filename", tempName),
                 new XAttribute("physical_partition_number", lun),
                 new XAttribute("label", "ZTE_READ"),
                 new XAttribute("start_sector", startSector),
                 new XAttribute("num_partition_sectors", sectors)));
-        WriteXml(temp, data);
-        try { if (File.Exists(outputFile)) File.Delete(outputFile); } catch { }
+        WriteXml(xmlPath, data);
 
-        var result = await _process.RunAsync(_paths.Tool("fh_loader.exe"),
-            [$@"--port=\\.\COM{port}", "--memoryname=" + memory, "--sendxml=" + temp,
-             "--convertprogram2read", "--mainoutputdir=" + Path.GetDirectoryName(outputFile)!,
-             "--skip_config", "--noprompt"],
-            workingDirectory: workDir, source: "edl-read", timeout: TimeSpan.FromMinutes(30),
-            cancellationToken: ct);
-
-        if (!File.Exists(outputFile))
-            throw new InvalidOperationException($"EDL read failed for {outputFile}.\n{result.Combined}");
-
-        var actualBytes = new FileInfo(outputFile).Length;
-        if (actualBytes < expectedBytes)
-            throw new InvalidOperationException(
-                $"EDL read returned {actualBytes} of {expectedBytes} bytes for {outputFile}.\n{result.Combined}");
-        if (actualBytes > expectedBytes)
+        try
         {
-            // Some loaders pad the last sector; keep the image at the exact requested size.
-            using var stream = new FileStream(outputFile, FileMode.Open, FileAccess.Write, FileShare.Read);
-            stream.SetLength(expectedBytes);
+            var result = await _process.RunAsync(_paths.Tool("fh_loader.exe"),
+                [$@"--port=\\.\COM{port}", "--memoryname=" + memory, "--sendxml=" + xmlPath,
+                 "--convertprogram2read", "--mainoutputdir=" + directory,
+                 "--skip_config", "--noprompt"],
+                workingDirectory: workDir, source: "edl-read", timeout: TimeSpan.FromMinutes(30),
+                cancellationToken: ct);
+
+            if (!result.Success)
+                throw new InvalidOperationException(
+                    $"EDL read failed (exit {result.ExitCode}" +
+                    (result.TimedOut ? ", timeout" : "") + (result.Cancelled ? ", cancelled" : "") +
+                    $") for {finalPath}.\n{result.Combined}");
+            if (!File.Exists(tempPath))
+                throw new InvalidOperationException(
+                    $"EDL read reported success but produced no file for {finalPath}.\n{result.Combined}");
+
+            var actualBytes = new FileInfo(tempPath).Length;
+            if (actualBytes < expectedBytes)
+                throw new InvalidOperationException(
+                    $"EDL read returned {actualBytes} of {expectedBytes} bytes for {finalPath}.\n{result.Combined}");
+            if (actualBytes > expectedBytes)
+            {
+                _log.Trace("edl",
+                    $"Reading {finalPath}: loader returned {actualBytes} bytes, trimming to {expectedBytes}.");
+                using var stream = new FileStream(tempPath, FileMode.Open, FileAccess.Write, FileShare.Read);
+                stream.SetLength(expectedBytes);
+            }
+
+            File.Move(tempPath, finalPath, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            try { if (File.Exists(xmlPath)) File.Delete(xmlPath); } catch { }
         }
     }
 

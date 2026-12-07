@@ -49,60 +49,142 @@ public static class GptParser
     private static readonly Guid EfiSystemPartition = new("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
 
     public static List<GptPartition> Parse(byte[] data, int sectorSize, int lun = 0)
+        => ParseValidated(data, sectorSize, lun);
+
+    /// <summary>
+    /// Parses a GPT only after validating both CRCs and every partition range.
+    /// Callers must not use unvalidated partition coordinates for a write.
+    /// </summary>
+    public static List<GptPartition> ParseValidated(byte[] data, int sectorSize, int lun = 0)
     {
-        var result = new List<GptPartition>();
         if (sectorSize <= 0) throw new ArgumentOutOfRangeException(nameof(sectorSize));
+        if (data is null) throw new ArgumentNullException(nameof(data));
 
         var headerOffset = FindHeaderOffset(data, sectorSize);
         if (headerOffset < 0)
             throw new InvalidDataException("GPT header signature not found.");
 
-        var entryLba = BitConverter.ToUInt64(data, headerOffset + 72);
-        var entryCount = BitConverter.ToUInt32(data, headerOffset + 80);
-        var entrySize = BitConverter.ToUInt32(data, headerOffset + 84);
-        if (entrySize < 128 || entrySize > 4096 || entryCount > 1024)
-            throw new InvalidDataException("Unsupported GPT entry layout.");
+        var validation = ValidateCrc(data, sectorSize);
+        if (!validation.HeaderCrcValid)
+            throw new InvalidDataException("GPT header CRC is invalid.");
+        if (!validation.EntriesValid)
+            throw new InvalidDataException("GPT partition entry array CRC is invalid.");
 
-        var entriesOffset = checked((long)entryLba * sectorSize);
-        if (entriesOffset < 0 || entriesOffset + (long)entryCount * entrySize > data.Length)
+        try
         {
-            // The readback may have been trimmed; try the header area directly.
-            entriesOffset = headerOffset + 92;
-            if (entriesOffset + (long)entryCount * entrySize > data.Length)
-                throw new InvalidDataException("GPT partition entries are outside the read buffer.");
-        }
+            var headerSize = BitConverter.ToUInt32(data, headerOffset + 12);
+            if (headerSize < 92 || headerSize > sectorSize || headerOffset + headerSize > data.Length)
+                throw new InvalidDataException("Unsupported GPT header size.");
 
-        for (var i = 0; i < entryCount; i++)
-        {
-            var offset = checked((int)(entriesOffset + i * entrySize));
-            var type = new Guid(data.AsSpan(offset, 16));
-            if (type == Guid.Empty) continue;
+            var currentLba = BitConverter.ToUInt64(data, headerOffset + 24);
+            var alternateLba = BitConverter.ToUInt64(data, headerOffset + 32);
+            var firstUsable = BitConverter.ToUInt64(data, headerOffset + 40);
+            var lastUsable = BitConverter.ToUInt64(data, headerOffset + 48);
+            var entryLba = BitConverter.ToUInt64(data, headerOffset + 72);
+            var entryCount = BitConverter.ToUInt32(data, headerOffset + 80);
+            var entrySize = BitConverter.ToUInt32(data, headerOffset + 84);
+            if (entrySize < 128 || entrySize > 4096 || entryCount == 0 || entryCount > 1024)
+                throw new InvalidDataException("Unsupported GPT entry layout.");
+            if (alternateLba == 0 || alternateLba == entryLba)
+                throw new InvalidDataException("GPT alternate LBA is invalid.");
+            var diskSectors = Math.Max(currentLba, alternateLba) + 1;
+            if (firstUsable < 2 || lastUsable < firstUsable || lastUsable >= diskSectors)
+                throw new InvalidDataException("GPT usable LBA range is invalid.");
 
-            var unique = new Guid(data.AsSpan(offset + 16, 16));
-            var first = BitConverter.ToUInt64(data, offset + 32);
-            var last = BitConverter.ToUInt64(data, offset + 40);
-            var attrs = BitConverter.ToUInt64(data, offset + 48);
-            var nameBytes = data.AsSpan(offset + 56, Math.Min(72, (int)entrySize - 56));
-            var name = Encoding.Unicode.GetString(nameBytes).TrimEnd('\0', ' ');
+            var length = checked((long)entryCount * entrySize);
+            var entriesOffset = ResolveEntriesOffset(data, headerOffset, entryLba, sectorSize, length);
 
-            if (string.IsNullOrWhiteSpace(name))
-                name = type == EfiSystemPartition ? "ESP" : $"partition_{i + 1}";
-
-            result.Add(new GptPartition
+            var result = new List<GptPartition>();
+            for (var i = 0; i < entryCount; i++)
             {
-                Index = i + 1,
-                Lun = lun,
-                SectorSize = sectorSize,
-                Name = name,
-                TypeGuid = type,
-                UniqueGuid = unique,
-                FirstLba = first,
-                LastLba = last,
-                Attributes = attrs
-            });
+                var offset = checked((int)(entriesOffset + i * entrySize));
+                var type = new Guid(data.AsSpan(offset, 16));
+                if (type == Guid.Empty) continue;
+
+                var unique = new Guid(data.AsSpan(offset + 16, 16));
+                var first = BitConverter.ToUInt64(data, offset + 32);
+                var last = BitConverter.ToUInt64(data, offset + 40);
+                var attrs = BitConverter.ToUInt64(data, offset + 48);
+                var nameBytes = data.AsSpan(offset + 56, Math.Min(72, (int)entrySize - 56));
+                var name = Encoding.Unicode.GetString(nameBytes).TrimEnd('\0', ' ');
+
+                if (string.IsNullOrWhiteSpace(name))
+                    name = type == EfiSystemPartition ? "ESP" : $"partition_{i + 1}";
+
+                result.Add(new GptPartition
+                {
+                    Index = i + 1,
+                    Lun = lun,
+                    SectorSize = sectorSize,
+                    Name = name,
+                    TypeGuid = type,
+                    UniqueGuid = unique,
+                    FirstLba = first,
+                    LastLba = last,
+                    Attributes = attrs
+                });
+            }
+
+            ValidateLayout(result, firstUsable, lastUsable, diskSectors);
+            return result;
+        }
+        catch (OverflowException ex)
+        {
+            throw new InvalidDataException("GPT arithmetic overflow.", ex);
+        }
+    }
+
+    public static void ValidateLayout(IReadOnlyList<GptPartition> partitions, ulong firstUsable,
+        ulong lastUsable, ulong diskSectors)
+    {
+        if (diskSectors == 0 || lastUsable >= diskSectors)
+            throw new InvalidDataException("GPT disk geometry is invalid.");
+
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var guids = new HashSet<Guid>();
+        var ordered = new List<GptPartition>(partitions.Count);
+        foreach (var partition in partitions)
+        {
+            if (partition.FirstLba == 0 && partition.LastLba == 0)
+                throw new InvalidDataException($"Partition {partition.Name} has zero size.");
+            if (partition.LastLba < partition.FirstLba)
+                throw new InvalidDataException($"Partition {partition.Name} has an inverted LBA range.");
+            if (partition.FirstLba < firstUsable || partition.LastLba > lastUsable)
+                throw new InvalidDataException(
+                    $"Partition {partition.Name} is outside the usable GPT range ({firstUsable}..{lastUsable}).");
+            if (partition.UniqueGuid == Guid.Empty)
+                throw new InvalidDataException($"Partition {partition.Name} has an empty unique GUID.");
+            if (!names.Add(partition.Name))
+                throw new InvalidDataException($"Duplicate GPT partition name: {partition.Name}.");
+            if (!guids.Add(partition.UniqueGuid))
+                throw new InvalidDataException($"Duplicate GPT partition GUID on {partition.Name}.");
+            checked { _ = partition.LastLba + 1; }
+            ordered.Add(partition);
         }
 
-        return result;
+        ordered.Sort((a, b) => a.FirstLba.CompareTo(b.FirstLba));
+        for (var i = 1; i < ordered.Count; i++)
+        {
+            if (ordered[i].FirstLba <= ordered[i - 1].LastLba)
+                throw new InvalidDataException(
+                    $"GPT partitions {ordered[i - 1].Name} and {ordered[i].Name} overlap.");
+        }
+    }
+
+    private static long ResolveEntriesOffset(byte[] data, int headerOffset, ulong entryLba,
+        int sectorSize, long length)
+    {
+        if (length <= 0) throw new InvalidDataException("GPT partition entries are empty.");
+        var absolute = checked((long)entryLba * sectorSize);
+        if (absolute >= 0 && absolute + length <= data.Length) return absolute;
+
+        // Buffers that start at the primary header: entries follow the header.
+        if (headerOffset + 92 + length <= data.Length) return headerOffset + 92;
+
+        // Buffers that start at the backup entry array: entries precede the header.
+        if (headerOffset - length >= 0) return headerOffset - length;
+
+        throw new InvalidDataException("GPT partition entries are outside the read buffer.");
     }
 
     /// <summary>
@@ -154,14 +236,18 @@ public static class GptParser
         if (entrySize < 128 || entrySize > 4096 || entryCount == 0 || entryCount > 1024)
             return new GptValidation(headerValid, false);
 
-        var offset = checked((long)entryLba * sectorSize);
-        var length = checked((long)entryCount * entrySize);
-        if (offset < 0 || length <= 0 || offset + length > data.Length)
+        try
+        {
+            var length = checked((long)entryCount * entrySize);
+            var offset = ResolveEntriesOffset(data, headerOffset, entryLba, sectorSize, length);
+            var storedEntriesCrc = BitConverter.ToUInt32(data, headerOffset + 88);
+            var entriesValid = Crc32(data.AsSpan((int)offset, (int)length)) == storedEntriesCrc;
+            return new GptValidation(headerValid, entriesValid);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or OverflowException)
+        {
             return new GptValidation(headerValid, false);
-
-        var storedEntriesCrc = BitConverter.ToUInt32(data, headerOffset + 88);
-        var entriesValid = Crc32(data.AsSpan((int)offset, (int)length)) == storedEntriesCrc;
-        return new GptValidation(headerValid, entriesValid);
+        }
     }
 
     private static readonly uint[] CrcTable = BuildCrcTable();

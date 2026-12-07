@@ -715,59 +715,90 @@ echo __ZTE_END__
         while (DateTime.UtcNow - started < timeout)
         {
             ct.ThrowIfCancellationRequested();
-            var port = GetPorts().FirstOrDefault(p => p.IsEdl);
+            var port = GetPorts().FirstOrDefault(p => p.IsEdl && p.HasComPort);
             if (port is not null) return;
-            progress?.Invoke("Waiting for Qualcomm HS-USB QDLoader 9008...");
+            progress?.Invoke("Waiting for Qualcomm HS-USB QDLoader 9008 (COM port)...");
             await Task.Delay(1000, ct);
         }
-        throw new TimeoutException("Qualcomm 9008 port was not found.");
+        throw new TimeoutException(
+            "Qualcomm 9008 was not found as a COM port. Check the USB cable and install the QDLoader driver.");
     }
 
     public IReadOnlyList<PortInfo> GetPorts()
     {
         var ports = new List<PortInfo>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenInstances = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenCom = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         try
         {
-            var guid = new Guid("4D36E978-E325-11CE-BFC1-08002BE10318");
-            var set = SetupDiGetClassDevs(ref guid, null, IntPtr.Zero, DIGCF_PRESENT);
-            if (set != IntPtr.Zero)
+            // DIGCF_ALLCLASSES is required: the 9008 QDLoader interface is not always
+            // registered under the Ports class GUID, so a Ports-only enumeration misses it.
+            var set = SetupDiGetClassDevs(IntPtr.Zero, null, IntPtr.Zero, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+            if (set == InvalidHandleValue)
+            {
+                _log.Trace("ports", "SetupDiGetClassDevs failed: Win32 error " + Marshal.GetLastWin32Error());
+            }
+            else
             {
                 try
                 {
                     for (uint index = 0; ; index++)
                     {
                         var data = new SP_DEVINFO_DATA { cbSize = (uint)Marshal.SizeOf<SP_DEVINFO_DATA>() };
-                        if (!SetupDiEnumDeviceInfo(set, index, ref data)) break;
+                        if (!SetupDiEnumDeviceInfo(set, index, ref data))
+                        {
+                            var error = Marshal.GetLastWin32Error();
+                            if (error != ERROR_NO_MORE_ITEMS)
+                                _log.Trace("ports", "SetupDiEnumDeviceInfo stopped: Win32 error " + error);
+                            break;
+                        }
 
                         var friendly = GetProperty(set, ref data, SPDRP_FRIENDLYNAME);
                         var desc = GetProperty(set, ref data, SPDRP_DEVICEDESC);
                         var hardware = GetProperty(set, ref data, SPDRP_HARDWAREID);
                         var instance = GetInstanceId(set, ref data);
-                        var text = string.IsNullOrWhiteSpace(friendly) ? desc : friendly;
-                        var match = ComPortRegex().Match(text);
-                        if (!match.Success) continue;
+                        if (string.IsNullOrWhiteSpace(friendly) && string.IsNullOrWhiteSpace(desc)
+                            && string.IsNullOrWhiteSpace(instance))
+                            continue;
 
-                        var name = match.Value.ToUpperInvariant();
-                        if (!seen.Add(name)) continue;
-                        var qualcomm = instance.Contains("VID_05C6", StringComparison.OrdinalIgnoreCase)
-                                       || text.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase)
-                                       || hardware.Contains("VID_05C6", StringComparison.OrdinalIgnoreCase);
-                        var edl = qualcomm && (text.Contains("9008", StringComparison.OrdinalIgnoreCase)
-                                               || text.Contains("QDLoader", StringComparison.OrdinalIgnoreCase)
-                                               || instance.Contains("PID_9008", StringComparison.OrdinalIgnoreCase));
-                        var diag = qualcomm && !edl
-                                   && (text.Contains("Diag", StringComparison.OrdinalIgnoreCase)
-                                       || instance.Contains("PID_901D", StringComparison.OrdinalIgnoreCase));
-                        ports.Add(new PortInfo
+                        var text = !string.IsNullOrWhiteSpace(friendly) ? friendly : desc;
+                        var haystack = string.Join(" ", text, hardware, instance);
+                        var qualcomm = haystack.Contains("VID_05C6", StringComparison.OrdinalIgnoreCase)
+                                       || haystack.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase);
+                        if (!qualcomm) continue;
+
+                        var match = ComPortRegex().Match(text);
+                        var comName = match.Success ? match.Value.ToUpperInvariant() : "";
+                        var edl = haystack.Contains("PID_9008", StringComparison.OrdinalIgnoreCase)
+                                  || haystack.Contains("9008", StringComparison.OrdinalIgnoreCase)
+                                  || haystack.Contains("QDLoader", StringComparison.OrdinalIgnoreCase);
+                        var diag = !edl
+                                   && (haystack.Contains("PID_901D", StringComparison.OrdinalIgnoreCase)
+                                       || text.Contains("Diag", StringComparison.OrdinalIgnoreCase)
+                                       || text.Contains("Diagnostic", StringComparison.OrdinalIgnoreCase));
+                        if (!edl && !diag) continue;
+
+                        var key = comName.Length > 0 ? "com:" + comName : "instance:" + instance;
+                        if (!seenInstances.Add(key)) continue;
+                        if (comName.Length > 0) seenCom.Add(comName);
+
+                        var port = new PortInfo
                         {
-                            Name = name,
-                            Description = text,
+                            // Never pretend a USB-only 9008 interface is a COM port: the
+                            // firehose tools need a real serial transport.
+                            Name = comName.Length > 0 ? comName : (edl ? "USB 9008" : "USB Diag"),
+                            Description = string.IsNullOrWhiteSpace(text) ? instance : text,
                             InstanceId = instance,
-                            IsQualcomm = qualcomm,
+                            IsQualcomm = true,
                             IsEdl = edl,
-                            IsDiag = diag
-                        });
+                            IsDiag = diag,
+                            HasComPort = comName.Length > 0
+                        };
+                        ports.Add(port);
+                        _log.Trace("ports",
+                            $"PnP {instance} '{port.Description}' => {(edl ? "EDL" : "Diag")}, " +
+                            (port.HasComPort ? port.Name : "no COM transport"));
                     }
                 }
                 finally
@@ -781,7 +812,7 @@ echo __ZTE_END__
             _log.Trace("ports", "SetupAPI enumeration failed: " + ex.Message);
         }
 
-        // Fallback: at least expose COM ports from the registry.
+        // Fallback: expose remaining COM ports from the registry as unclassified ports.
         try
         {
             using var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DEVICEMAP\SERIALCOMM");
@@ -790,14 +821,23 @@ echo __ZTE_END__
                 foreach (var valueName in key.GetValueNames())
                 {
                     if (key.GetValue(valueName) is not string portName) continue;
-                    if (!ComPortRegex().IsMatch(portName) || !seen.Add(portName)) continue;
-                    ports.Add(new PortInfo { Name = portName, Description = valueName });
+                    var match = ComPortRegex().Match(portName);
+                    if (!match.Success || !seenCom.Add(match.Value.ToUpperInvariant())) continue;
+                    ports.Add(new PortInfo
+                    {
+                        Name = match.Value.ToUpperInvariant(),
+                        Description = valueName + " (unclassified serial port)",
+                        HasComPort = true
+                    });
                 }
             }
         }
         catch { }
 
-        return ports.OrderBy(p => p.Number).ToList();
+        return ports
+            .OrderBy(p => p.IsEdl ? 0 : p.IsDiag ? 1 : 2)
+            .ThenBy(p => p.Number)
+            .ToList();
     }
 
     private static string GetProperty(IntPtr set, ref SP_DEVINFO_DATA data, uint property)
@@ -822,6 +862,9 @@ echo __ZTE_END__
     private static partial Regex ComPortRegex();
 
     private const uint DIGCF_PRESENT = 0x02;
+    private const uint DIGCF_ALLCLASSES = 0x04;
+    private const int ERROR_NO_MORE_ITEMS = 259;
+    private static readonly IntPtr InvalidHandleValue = new(-1);
     private const uint SPDRP_DEVICEDESC = 0x00;
     private const uint SPDRP_HARDWAREID = 0x01;
     private const uint SPDRP_FRIENDLYNAME = 0x0C;
@@ -837,6 +880,9 @@ echo __ZTE_END__
 
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, string? enumerator, IntPtr hwndParent, uint flags);
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr SetupDiGetClassDevs(IntPtr classGuid, string? enumerator, IntPtr hwndParent, uint flags);
 
     [DllImport("setupapi.dll", SetLastError = true)]
     private static extern bool SetupDiEnumDeviceInfo(IntPtr deviceInfoSet, uint memberIndex, ref SP_DEVINFO_DATA deviceInfoData);

@@ -39,12 +39,16 @@ public sealed class BackupPartitionEntry
     public ulong SectorCount { get; set; }
     public int SectorSize { get; set; }
     public string File { get; set; } = "";
+    public string? Sha256 { get; set; }
 }
 
 public sealed class UnlockBackupManifest
 {
+    public int FormatVersion { get; set; } = 2;
     public string Product { get; set; } = "";
     public string Scheme { get; set; } = "";
+    public string Memory { get; set; } = "";
+    public int SectorSize { get; set; }
     public string Slot { get; set; } = "";
     public bool AbLayout { get; set; }
     public string BackupFolder { get; set; } = "";
@@ -55,7 +59,9 @@ public sealed class UnlockBackupManifest
     public int GptLun { get; set; } = -1;
     public int GptSectorSize { get; set; }
     public string? GptOriginalFile { get; set; }
+    public string? GptOriginalSha256 { get; set; }
     public string? GptBackupFile { get; set; }
+    public string? GptBackupSha256 { get; set; }
     public ulong GptBackupStart { get; set; }
     public ulong GptBackupSectors { get; set; }
     public bool ModifiedGptFlashed { get; set; }
@@ -154,61 +160,113 @@ public sealed class ToolboxOperations
     }
 
     public async Task<List<PartitionTable>> ReadPartitionMapAsync(EdlSession session, CancellationToken ct,
-        IProgress<BackupProgress>? progress = null)
+        IProgress<BackupProgress>? progress = null, bool requireValidGpt = true)
     {
         var maxLun = session.Memory.Equals(EdlStorage.Ufs, StringComparison.OrdinalIgnoreCase) ? 6 : 1;
+        var sectorSize = EdlStorage.SectorSize(session.Memory);
         var result = new List<PartitionTable>();
         for (var lun = 0; lun < maxLun; lun++)
         {
             ct.ThrowIfCancellationRequested();
             progress?.Report(new BackupProgress(lun * 100.0 / maxLun, $"Reading GPT LUN {lun}..."));
+
+            byte[] raw;
+            string gptFile;
             try
             {
-                var gptFile = await _edl.ReadGptAsync(session.Port, session.Memory, lun, session.WorkDirectory, ct);
-                var raw = await File.ReadAllBytesAsync(gptFile, ct);
-                var sectorSize = EdlStorage.SectorSize(session.Memory);
-                var parsed = GptParser.Parse(raw, sectorSize, lun);
-                var partitions = parsed.Select(p => new PartitionLocation(
-                    p.Name, lun, p.FirstLba, p.SectorCount, sectorSize)).ToList();
-                var backupLba = GptParser.ReadAlternateLba(raw, sectorSize);
-                var backupSectors = session.Memory.Equals(EdlStorage.Emmc, StringComparison.OrdinalIgnoreCase)
-                    ? 33ul : 5ul;
-                var backupStart = backupLba + 1 >= backupSectors ? backupLba + 1 - backupSectors : 0;
-                string? backupFile = null;
-                if (backupLba > 0 && backupStart > 0)
-                {
-                    try
-                    {
-                        backupFile = Path.Combine(session.WorkDirectory, $"gpt_backup{lun}.bin");
-                        await _edl.ReadSectorsAsync(session.Port, session.Memory, lun, backupStart,
-                            (int)backupSectors, backupFile, session.WorkDirectory, ct);
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Error("edl", $"Could not read backup GPT for LUN {lun}: {ex.Message}");
-                        backupFile = null;
-                    }
-                }
-
-                result.Add(new PartitionTable(lun, gptFile, backupFile, backupStart,
-                    backupSectors, partitions));
-                _log.Info("edl", $"LUN {lun}: {partitions.Count} partitions.");
+                gptFile = await _edl.ReadGptAsync(session.Port, session.Memory, lun, session.WorkDirectory, ct);
+                raw = await File.ReadAllBytesAsync(gptFile, ct);
             }
             catch (Exception ex)
             {
-                _log.Warn("edl", $"LUN {lun} is unavailable or has no readable GPT: {ex.Message}");
+                _log.Warn("edl", $"LUN {lun} is unavailable or could not be read: {ex.Message}");
+                continue;
             }
+
+            List<GptPartition> parsed;
+            try
+            {
+                parsed = GptParser.Parse(raw, sectorSize, lun);
+            }
+            catch (InvalidDataException ex) when (IsMissingGpt(ex))
+            {
+                _log.Info("edl", $"LUN {lun}: no GPT signature (treated as absent).");
+                continue;
+            }
+            catch (Exception ex)
+            {
+                if (requireValidGpt)
+                    throw new InvalidDataException($"LUN {lun} contains an invalid GPT: {ex.Message}", ex);
+                _log.Warn("edl", $"LUN {lun} has an invalid GPT and was skipped: {ex.Message}");
+                continue;
+            }
+
+            var backupLba = GptParser.ReadAlternateLba(raw, sectorSize);
+            var backupSectors = session.Memory.Equals(EdlStorage.Emmc, StringComparison.OrdinalIgnoreCase)
+                ? 33ul : 5ul;
+            var backupStart = backupLba + 1 >= backupSectors ? backupLba + 1 - backupSectors : 0;
+            if (backupLba == 0 || backupStart == 0)
+                throw new InvalidDataException($"LUN {lun} GPT has no usable backup header location.");
+
+            var backupFile = Path.Combine(session.WorkDirectory, $"gpt_backup{lun}.bin");
+            try
+            {
+                await _edl.ReadSectorsAsync(session.Port, session.Memory, lun, backupStart,
+                    (int)backupSectors, backupFile, session.WorkDirectory, ct);
+                var backupRaw = await File.ReadAllBytesAsync(backupFile, ct);
+                var backupParsed = GptParser.Parse(backupRaw, sectorSize, lun);
+                if (!SameLayout(parsed, backupParsed))
+                    throw new InvalidDataException(
+                        $"LUN {lun}: primary and backup GPT layouts do not match.");
+            }
+            catch (Exception ex)
+            {
+                if (requireValidGpt)
+                    throw new InvalidDataException(
+                        $"LUN {lun}: the backup GPT could not be validated: {ex.Message}", ex);
+                _log.Warn("edl", $"LUN {lun}: backup GPT was not validated: {ex.Message}");
+                backupFile = "";
+            }
+
+            var partitions = parsed.Select(p => new PartitionLocation(
+                p.Name, lun, p.FirstLba, p.SectorCount, sectorSize)).ToList();
+            result.Add(new PartitionTable(lun, gptFile, string.IsNullOrEmpty(backupFile) ? null : backupFile,
+                backupStart, backupSectors, partitions));
+            _log.Info("edl", $"LUN {lun}: {partitions.Count} partitions, primary and backup GPT validated.");
         }
         return result;
     }
 
+    private static bool IsMissingGpt(InvalidDataException ex) =>
+        ex.Message.Contains("signature not found", StringComparison.OrdinalIgnoreCase);
+
+    private static bool SameLayout(IReadOnlyList<GptPartition> primary, IReadOnlyList<GptPartition> backup)
+    {
+        if (primary.Count != backup.Count) return false;
+        var left = primary.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        var right = backup.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        for (var i = 0; i < left.Count; i++)
+        {
+            if (!left[i].Name.Equals(right[i].Name, StringComparison.OrdinalIgnoreCase)
+                || left[i].FirstLba != right[i].FirstLba
+                || left[i].LastLba != right[i].LastLba
+                || left[i].UniqueGuid != right[i].UniqueGuid)
+                return false;
+        }
+        return true;
+    }
+
     public static PartitionLocation? FindPartition(IEnumerable<PartitionTable> tables, params string[] names)
     {
+        var all = tables.SelectMany(t => t.Partitions).ToList();
         foreach (var name in names)
         {
-            var found = tables.SelectMany(t => t.Partitions)
-                .FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (found is not null) return found;
+            var matches = all.Where(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (matches.Count > 1)
+                throw new InvalidOperationException(
+                    $"Partition '{name}' is ambiguous: it exists on LUNs " +
+                    string.Join(", ", matches.Select(p => p.Lun).Distinct()) + ".");
+            if (matches.Count == 1) return matches[0];
         }
         return null;
     }
@@ -429,8 +487,11 @@ public sealed class ToolboxOperations
         var folder = _paths.CreateBackupFolder(model.Product + "_unlock");
         var manifest = new UnlockBackupManifest
         {
+            FormatVersion = 2,
             Product = model.Product,
             Scheme = model.BlPlan,
+            Memory = session.Memory,
+            SectorSize = EdlStorage.SectorSize(session.Memory),
             Slot = slot,
             AbLayout = model.IsAB,
             BackupFolder = folder,
@@ -453,7 +514,8 @@ public sealed class ToolboxOperations
                 StartSector = p.StartSector,
                 SectorCount = p.SectorCount,
                 SectorSize = p.SectorSize,
-                File = fileName
+                File = fileName,
+                Sha256 = await ComputeSha256Async(path, ct)
             };
             manifest.Partitions.Add(entry);
             _log.Success("unlock", $"Backed up {p.Name} -> {fileName}");
@@ -507,12 +569,16 @@ public sealed class ToolboxOperations
             manifest.GptSectorSize = EdlStorage.SectorSize(session.Memory);
             manifest.GptOriginalFile = $"gpt_original_{targetGpt.Lun}.bin";
             File.Copy(targetGpt.GptFile, Path.Combine(folder, manifest.GptOriginalFile), overwrite: true);
+            manifest.GptOriginalSha256 = await ComputeSha256Async(
+                Path.Combine(folder, manifest.GptOriginalFile), ct);
 
             if (string.IsNullOrWhiteSpace(targetGpt.BackupGptFile) || !File.Exists(targetGpt.BackupGptFile))
                 throw new InvalidOperationException(
                     "The backup GPT could not be saved. Refusing to modify the GPT before the first write.");
             manifest.GptBackupFile = $"gpt_backup_original_{targetGpt.Lun}.bin";
             File.Copy(targetGpt.BackupGptFile, Path.Combine(folder, manifest.GptBackupFile), overwrite: true);
+            manifest.GptBackupSha256 = await ComputeSha256Async(
+                Path.Combine(folder, manifest.GptBackupFile), ct);
             manifest.GptBackupStart = targetGpt.BackupGptStart;
             manifest.GptBackupSectors = targetGpt.BackupGptSectors;
 
@@ -1095,6 +1161,79 @@ public sealed class ToolboxOperations
             Created = manifest.Created
         };
         WriteJsonAtomic(Path.Combine(_paths.BackupRoot, "pending-restore.json"), marker);
+    }
+
+    private static async Task<string> ComputeSha256Async(string file, CancellationToken ct)
+    {
+        await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var hash = await SHA256.HashDataAsync(stream, ct);
+        return Convert.ToHexString(hash);
+    }
+
+    private static async Task VerifyBackupFileAsync(string file, long expectedSize, string? expectedSha256,
+        string label, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(expectedSha256))
+            throw new InvalidDataException(
+                $"{label}: the manifest has no SHA-256. This backup was made by an older version; " +
+                "restore is blocked until a verified backup exists.");
+        var info = new FileInfo(file);
+        if (!info.Exists)
+            throw new FileNotFoundException($"{label}: backup file is missing.", file);
+        if (expectedSize <= 0 || info.Length != expectedSize)
+            throw new InvalidDataException(
+                $"{label}: expected {expectedSize} bytes, found {info.Length}.");
+        var actual = await ComputeSha256Async(file, ct);
+        if (!actual.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"{label}: SHA-256 mismatch.");
+    }
+
+    private static string ResolveBackupPath(string root, string relative, string label)
+    {
+        if (string.IsNullOrWhiteSpace(relative))
+            throw new InvalidDataException($"{label}: empty backup path.");
+        if (relative.Contains(':') || Path.IsPathRooted(relative))
+            throw new InvalidDataException($"{label}: absolute or alternate-stream path is not allowed.");
+        var fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                       + Path.DirectorySeparatorChar;
+        var full = Path.GetFullPath(Path.Combine(fullRoot, relative));
+        if (!full.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"{label}: path escapes the backup folder.");
+        var parent = Path.GetDirectoryName(full);
+        while (!string.IsNullOrEmpty(parent)
+               && parent.Length >= fullRoot.Length - 1)
+        {
+            if (Directory.Exists(parent)
+                && (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException($"{label}: reparse point in the backup path.");
+            if (parent.Equals(fullRoot.TrimEnd(Path.DirectorySeparatorChar),
+                    StringComparison.OrdinalIgnoreCase)) break;
+            parent = Path.GetDirectoryName(parent);
+        }
+        if (File.Exists(full) && (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException($"{label}: symlinked backup file is not allowed.");
+        return full;
+    }
+
+    private static void ValidateBackupEntry(BackupPartitionEntry entry, int sectorSize)
+    {
+        if (string.IsNullOrWhiteSpace(entry.Name))
+            throw new InvalidDataException("The unlock manifest contains an entry without a partition name.");
+        if (entry.Lun < 0 || entry.Lun > 5)
+            throw new InvalidDataException($"Partition {entry.Name}: invalid LUN {entry.Lun}.");
+        if (entry.SectorSize != sectorSize)
+            throw new InvalidDataException(
+                $"Partition {entry.Name}: sector size {entry.SectorSize} does not match {sectorSize}.");
+        if (entry.SectorCount == 0)
+            throw new InvalidDataException($"Partition {entry.Name}: zero sector count.");
+        try
+        {
+            _ = checked(entry.StartSector + entry.SectorCount);
+        }
+        catch (OverflowException ex)
+        {
+            throw new InvalidDataException($"Partition {entry.Name}: sector range overflow.", ex);
+        }
     }
 
     private static void WriteJsonAtomic<T>(string file, T value)

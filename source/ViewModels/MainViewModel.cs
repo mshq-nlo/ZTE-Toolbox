@@ -804,26 +804,42 @@ public sealed class MainViewModel : ObservableObject
 
     private int RequireEdlPort()
     {
-        if (SelectedPort is { IsEdl: true }) return SelectedPort.Number;
-        var port = Device.EdlPort ?? Ports.FirstOrDefault(p => p.IsEdl);
-        if (port is not null)
+        if (SelectedPort is { IsEdl: true, HasComPort: true } selected) return selected.Number;
+
+        var candidates = Ports.Where(p => p.IsEdl && p.HasComPort).ToList();
+        if (candidates.Count == 1)
         {
-            SelectedPort = port;
-            return port.Number;
+            SelectedPort = candidates[0];
+            return candidates[0].Number;
         }
+        if (candidates.Count > 1)
+            throw new InvalidOperationException(L("error.multipleEdlPorts",
+                "More than one Qualcomm 9008 COM port was found. Select the correct port in the list before continuing."));
+
+        if (Ports.Any(p => p.IsEdl && !p.HasComPort))
+            throw new InvalidOperationException(L("error.edlNoCom",
+                "The Qualcomm 9008 device is visible on USB, but Windows did not create a COM port. " +
+                "Install or reinstall the Qualcomm QDLoader 9008 driver, then reconnect the phone. " +
+                "The EDL tools cannot use a USB-only interface."));
+
         throw new InvalidOperationException(L("error.noEdlPort",
             "No Qualcomm 9008 (EDL) port found. Put the phone into EDL mode and install the QDLoader driver."));
     }
 
     private int RequireDiagPort()
     {
-        if (SelectedPort is { IsDiag: true }) return SelectedPort.Number;
-        var port = Device.DiagPort ?? Ports.FirstOrDefault(p => p.IsDiag);
-        if (port is not null)
+        if (SelectedPort is { IsDiag: true, HasComPort: true } selected) return selected.Number;
+
+        var candidates = Ports.Where(p => p.IsDiag && p.HasComPort).ToList();
+        if (candidates.Count == 1)
         {
-            SelectedPort = port;
-            return port.Number;
+            SelectedPort = candidates[0];
+            return candidates[0].Number;
         }
+        if (candidates.Count > 1)
+            throw new InvalidOperationException(L("error.multipleDiagPorts",
+                "More than one diagnostic (Diag) COM port was found. Select the correct port in the list before continuing."));
+
         throw new InvalidOperationException(L("error.noDiagPort",
             "No diagnostic (Diag) port found. Enable USB debugging, then use 'Enable Diag mode' or dial *#*#2846579#*#* and select the diagnostic USB mode."));
     }
@@ -866,11 +882,13 @@ public sealed class MainViewModel : ObservableObject
     {
         var snapshot = await _s.Detector.DetectAsync(ct);
         Device = snapshot;
-        if (snapshot.EdlPort is { } existing)
+        if (snapshot.EdlPort is { HasComPort: true } existing)
         {
             SelectedPort = existing;
             return existing.Number;
         }
+        if (snapshot.EdlPort is { } usbOnly)
+            _s.Log.Warn("edl", "9008 is visible on USB but has no COM transport: " + usbOnly.Description);
 
         var autoAttempted = false;
         if (snapshot.IsAdb)
@@ -949,20 +967,24 @@ public sealed class MainViewModel : ObservableObject
         while (DateTime.UtcNow - started < timeout)
         {
             ct.ThrowIfCancellationRequested();
-            var port = _s.Detector.GetPorts().FirstOrDefault(p => p.IsEdl);
+            var detected = _s.Detector.GetPorts();
+            var port = detected.FirstOrDefault(p => p.IsEdl && p.HasComPort);
             if (port is not null)
             {
                 SelectedPort = port;
                 Ports.Clear();
-                foreach (var item in _s.Detector.GetPorts().OrderBy(p => p.Number)) Ports.Add(item);
+                foreach (var item in detected) Ports.Add(item);
                 SetStatus(L("status.edlFound", "Qualcomm 9008 port found: ") + port.Name);
                 return port.Number;
             }
-            SetStatus(L("status.waitingEdl", "Waiting for Qualcomm HS-USB QDLoader 9008..."));
+            SetStatus(detected.Any(p => p.IsEdl && !p.HasComPort)
+                ? L("status.edlNoCom",
+                    "9008 is detected on USB, but Windows has no COM port for it. Installing / reinstalling the QDLoader 9008 driver...")
+                : L("status.waitingEdl", "Waiting for Qualcomm HS-USB QDLoader 9008 (COM port)..."));
             await Task.Delay(1200, ct);
         }
         throw new TimeoutException(L("error.edlTimeout",
-            "Timed out waiting for the 9008 port. Check the USB cable and the QDLoader driver."));
+            "Timed out waiting for the 9008 COM port. Check the USB cable and install/reinstall the Qualcomm QDLoader 9008 driver."));
     }
 
     private async Task<EdlSession> OpenEdlSessionAsync(ToolboxModel model, CancellationToken ct)
@@ -1401,7 +1423,8 @@ public sealed class MainViewModel : ObservableObject
         var model = RequireModel();
         var session = await OpenEdlSessionAsync(model, ct);
         SetStatus(L("partition.reading", "Reading GPT from all LUNs..."));
-        var tables = await _s.Operations.ReadPartitionMapAsync(session, ct, CreateProgress());
+        var tables = await _s.Operations.ReadPartitionMapAsync(
+            session, ct, CreateProgress(), requireValidGpt: false);
         Partitions.Clear();
         foreach (var p in tables.SelectMany(t => t.Partitions)
                      .OrderBy(p => p.Lun).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase))

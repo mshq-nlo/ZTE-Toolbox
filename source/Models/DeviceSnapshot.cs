@@ -63,7 +63,9 @@ public sealed class PortInfo
     public bool IsQualcomm { get; init; }
     public bool IsEdl { get; init; }
     public bool IsDiag { get; init; }
-    public int Number => int.TryParse(Name.TrimStart('C', 'O', 'M'), out var n) ? n : 999;
+    public bool HasComPort { get; init; } = true;
+    public int Number => Name.StartsWith("COM", StringComparison.OrdinalIgnoreCase)
+                         && int.TryParse(Name[3..], out var n) ? n : 999;
 
     public override string ToString() => $"{Name} — {Description}";
 }
