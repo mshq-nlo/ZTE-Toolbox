@@ -1,0 +1,65 @@
+name: Feature request
+description: Suggest a new operation, model or UI improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Feature requests are welcome. Please describe the **problem** first — the solution is easier to discuss afterwards.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: What can you not do today, or what takes too many steps?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+      description: How should it work in the app? Which page should own it?
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Related model or product code
+      description: Leave empty if the request is not model-specific
+      placeholder: NX809J
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - New device operation
+        - New model / payload data
+        - Localization (English / Русский / 简体中文)
+        - Theme and visuals
+        - Logging and diagnostics
+        - Build and packaging
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: reference
+    attributes:
+      label: References
+      description: Upstream batch script lines, firmware package names, forum threads, screenshots
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate
+          required: true
+        - label: This is not a request for warez, paid unlock services or leaked firmware
+          required: true

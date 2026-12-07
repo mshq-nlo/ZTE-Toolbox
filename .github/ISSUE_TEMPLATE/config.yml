@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Download the latest release
+    url: https://github.com/mshq-nlo/ZTE-Toolbox/releases/latest
+    about: Run the app first — many questions are answered by the release notes.
+  - name: Read the documentation
+    url: https://github.com/mshq-nlo/ZTE-Toolbox#-quick-start
+    about: Setup, EDL requirements, model table and troubleshooting.
+  - name: Questions and general chat
+    url: https://github.com/mshq-nlo/ZTE-Toolbox/discussions
+    about: Use Discussions for questions that are not bug reports.

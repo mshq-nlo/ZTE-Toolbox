@@ -1,0 +1,108 @@
+name: Bug report
+description: Something does not work — a page, an operation, detection or the UI
+title: "[Bug]: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem. **Do not paste IMEI, serial numbers, QCN dumps or full backup paths** — redact them first.
+
+        If the phone is bricked right now, say so in the first line and stop all further operations.
+
+  - type: input
+    id: app-version
+    attributes:
+      label: App version
+      description: Shown at the bottom of the sidebar (e.g. `v2.0.0 native`)
+      placeholder: v2.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: page
+    attributes:
+      label: Which page?
+      options:
+        - Overview
+        - Unlock bootloader
+        - Magisk root
+        - Firmware variant
+        - EDL full flash
+        - Recovery
+        - Partitions
+        - Backup & restore
+        - Slot manager
+        - QCN / modem
+        - Tools
+        - Drivers
+        - Settings
+        - Logs
+        - App does not start
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Device model and firmware
+      description: Product code from the selector, plus the firmware version
+      placeholder: NX769J · RedMagic 9 · REDMAGIC OS 11.0.4 MR1 EU
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Device mode when the problem happened
+      options:
+        - Android (ADB)
+        - Fastboot
+        - Fastbootd
+        - EDL / 9008
+        - Diagnostic (QCN)
+        - No device connected
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, what actually happened, and the exact error text from the app
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Select NX769J
+        2. Connect the phone in ADB mode
+        3. Open Backup & restore → Start
+        4. Error appears after ~10 seconds
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: Copy from the Logs page or `%LOCALAPPDATA%\ZteToolbox\logs\app-*.log`. Redact serials and IMEI.
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I am running the app as administrator
+          required: true
+        - label: The `payload` folder is next to `ZteToolbox.exe`
+          required: true
+        - label: I have a full EDL backup (or the phone is already bricked)
+          required: false
+        - label: I removed IMEI, serial numbers and personal data from this report
+          required: true

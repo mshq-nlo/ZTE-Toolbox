@@ -1,0 +1,60 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
+
+---
+
+## [2.0.0] — 2026-11-28
+
+Rebased on **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4) and rebuilt the repository presentation.
+
+### Added
+
+- **Firmware variant page** (`一键改定制`, upstream menu item 21): reads the `ztecfg` partition in EDL, backs it up, decodes the current 32-byte identifier at offset `4320`, patches it with the hex value from the model's `variantflag.csv` and writes the partition back.
+  - Aborts without writing when the current value is not present in the model's table.
+  - Flags table rows that share the same hex value (upstream `NX769J` `GEN_EU` / `GEN_CN` duplicate).
+  - No bootloader unlock and no serial-number change.
+- `VariantFlagService` and `VariantFlagEntry`: header-driven CSV parser with UTF-8 → GB18030 → Latin-1 fallback, strict 32-byte hex validation and zero-padding.
+- Model support for `NX711J`, `NX721J`, `NX769J`, `NX733J` and `NX799J`, including the new per-model EDL programmers and `variantflag.csv` tables (11 tables in total, converted GB18030 → UTF-8).
+- AVB exploit mapping for `NX733J` and `NX799J` (`anonymous1` / `8e`).
+- Localization keys for the new page and all variant names in English, Russian and 简体中文.
+- Two offline tests: model-database coverage/aliases and the `ztecfg` variant patch round-trip.
+- Repository files: rewritten `README.md` with badges, screenshots and a supported-model table, `CHANGELOG.md`, `LICENSE`, `THIRD-PARTY-NOTICES.md`, issue templates and `docs/screenshots/`.
+- Sidebar entries now expose readable UI Automation names.
+
+### Changed
+
+- `PQ83A01` was split upstream into `NX721J` (Nubia Z60 Ultra) and `NX769J` (RedMagic 9). The alias direction was reversed: `PQ83A01` now resolves to `NX769J`.
+- `NX737J` no longer aliases `NX799J`; `NX799J` is its own model (RedMagic 11 Air).
+- Added aliases `NX712J` / `PQ82A01` → `NX711J` and `NX733J_NY` / `NX736J` → `NX733J`.
+- Model database rebuilt from 1.3.1: 39 models (was 35), UTF-8 with BOM, blank lines between rows.
+- English names for `P636A01` and `ailsa_ii`, plus a `Snapdragon 7 Gen 1` mapping.
+- Version bumped to `2.0.0` in the project file, the UI and the documentation.
+
+### Removed
+
+- The obsolete `PQ83A01` payload folder (its programmer is now `NX769J`).
+- The upstream debug artifact `NX789J\variantflag-test.csv`.
+
+---
+
+## [1.0.0] — 2026-11-24
+
+First public release: a native C#/WPF replacement for the batch-script toolbox, based on **1.2.8-beta4**.
+
+### Added
+
+- Native ADB, fastboot and EDL (Sahara/Firehose) integration — no `.bat` wrappers, no console windows.
+- Pages: Overview, Unlock bootloader, Magisk root, EDL full flash, Recovery, Partitions, Backup & restore, Slot manager, QCN / modem, Tools, Drivers, Settings, Logs.
+- Native unlock flows per `BlPlan` (`flashabl`, `direct`, `avb`, `efisp`, `special__*`) with a crash-safe `pending-restore.json` marker.
+- Full EDL backup that also emits a flashable `rawprogram`/`patch` XML set.
+- Device detection for ADB, fastboot, fastbootd, 9008 and diagnostic ports, with cross-checked bootloader state and an explicit low-confidence warning.
+- Root detection for Magisk, KernelSU, SukiSU, APatch, SuperSU and KingRoot.
+- Two-step, 3-second-delayed confirmation dialogs before locking the bootloader.
+- Localization: 简体中文, English, Русский (live switching); Light / Dark / Auto themes.
+- Bundled payload: ADB, fastboot, firehose tools, QCN utilities, scrcpy, Magisk 29.0 and per-model EDL programmers.
+- Four offline tests covering the XML flash plan, GPT handling and the unlock/restore flow.
+
+[2.0.0]: ../../releases/tag/v2.0.0
+[1.0.0]: ../../releases/tag/v1.0.0
