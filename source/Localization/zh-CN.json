@@ -2,7 +2,6 @@
   "window.close": "关闭",
   "window.minimize": "最小化",
   "window.maximize": "最大化 / 还原",
-
   "common.refresh": "刷新",
   "common.scan": "重新扫描",
   "common.openFolder": "打开文件夹",
@@ -16,11 +15,9 @@
   "common.notSupported": "不支持",
   "common.yes": "是",
   "common.noGoBack": "否，返回",
-
   "sidebar.search": "搜索设置",
   "sidebar.noResults": "没有匹配的页面",
   "sidebar.language": "语言",
-
   "nav.overview": "概览",
   "nav.unlock": "解锁引导程序",
   "nav.root": "Magisk Root",
@@ -34,12 +31,13 @@
   "nav.driver": "驱动",
   "nav.settings": "设置",
   "nav.logs": "日志",
-
+  "nav.variant": "一键改定制",
+  "page.variant.subtitle": "切换抵制版本（普通版/典藏版/主题版/欧版）",
+  "op.variant": "一键改定制",
   "Group.Device": "设备",
   "Group.Flash": "刷机与修复",
   "Group.Connectivity": "连接",
   "Group.System": "系统",
-
   "page.overview.subtitle": "设备状态、机型配置和快捷操作",
   "page.unlock.subtitle": "在安全备份的帮助下解锁或锁定引导程序",
   "page.root.subtitle": "使用 Magisk 修补 boot 并刷回设备",
@@ -53,7 +51,6 @@
   "page.driver.subtitle": "安装并验证高通 QDLoader 驱动",
   "page.settings.subtitle": "语言、文件夹和应用信息",
   "page.logs.subtitle": "完整的应用日志",
-
   "mode.none": "未连接设备",
   "mode.adbRecovery": "ADB · Recovery",
   "mode.adbSideload": "ADB · Sideload",
@@ -77,7 +74,6 @@
   "device.rootClean": "未检测到 su 二进制或管理器应用。",
   "device.rootLockedConflict": "检测到 Root，但引导程序报告为已锁定。这可能是属性欺骗或工程版系统。",
   "device.blConflict": "引导程序信号冲突（{0}）。请将此状态视为未验证。",
-
   "model.none": "未选择机型",
   "scheme.direct": "Fastboot 直接解锁",
   "scheme.flashabl": "EDL ABL 方案",
@@ -85,7 +81,6 @@
   "scheme.avb": "EDL AVB / UEFI 方案",
   "scheme.ailsa": "EDL ailsa II 方案",
   "scheme.none": "该机型不支持解锁引导程序",
-
   "status.scanning": "正在扫描已连接的设备…",
   "status.detected": "已检测到：{0}",
   "status.noDevice": "未检测到设备。请连接手机或进入 9008 模式。",
@@ -97,7 +92,6 @@
   "status.edlReady": "EDL 已就绪。存储类型：",
   "status.fastbootLock": "正在执行 fastboot flashing lock…",
   "status.fastbootUnlock": "正在执行 fastboot flashing unlock…",
-
   "overview.connected": "已连接设备",
   "overview.mode": "模式",
   "overview.android": "ANDROID",
@@ -123,7 +117,6 @@
   "overview.driver": "安装 QDLoader 驱动",
   "overview.safety": "刷机前必读",
   "overview.safetyText": "请务必先做完整的 EDL 备份。刷入错误的固件包或分区可能会让手机永久变砖。每个危险操作前，应用都会再次确认。",
-
   "unlock.title": "引导程序",
   "unlock.subtitle": "解锁或锁定引导程序。应用会先备份所有将被修改的分区。",
   "unlock.schemeHint": "检测到的解锁方案",
@@ -190,7 +183,6 @@
   "unlock.pendingText": "上次引导程序解锁未完成。现在从安全备份恢复原始分区吗？\n\n备份：{0}",
   "unlock.pendingMissingFolder": "上次引导程序解锁未完成，但备份文件夹不存在：\n\n{0}",
   "unlock.pendingMissingManifest": "上次引导程序解锁未完成，但以下文件夹中缺少 unlock-backup.json：\n\n{0}",
-
   "root.title": "Magisk Root",
   "root.subtitle": "读取 boot 镜像，用内置 Magisk 修补，然后刷回设备。请始终保留原始镜像。",
   "root.step1": "1 · 原始 boot 镜像",
@@ -229,7 +221,6 @@
   "root.flashDone": "boot 镜像已刷入。重启手机以启动 Magisk。",
   "root.magiskInstalled": "Magisk 已安装。请打开应用并完成额外设置。",
   "root.noBoot": "未找到 boot 分区。",
-
   "flash.title": "EDL 全量刷机",
   "flash.subtitle": "写入完整的高通 9008 固件包，包括引导程序和系统分区。",
   "flash.packageTitle": "固件包",
@@ -254,7 +245,6 @@
   "flash.done": "全量刷机完成，手机正在重启。",
   "flash.pickFolder": "选择固件文件夹",
   "flash.pickZip": "选择固件 ZIP/7z",
-
   "recovery.title": "Recovery",
   "recovery.subtitle": "将 TWRP 刷入 recovery 或 boot 分区、临时启动，或注入 boot 镜像。",
   "recovery.actionsTitle": "Recovery 操作",
@@ -278,7 +268,6 @@
   "recovery.confirmText": "将先备份当前 boot/recovery 分区。引导程序必须已解锁。\n\n是否继续？",
   "recovery.done": "Recovery 操作完成。如有需要，请手动重启进入 Recovery。",
   "recovery.booted": "Recovery 镜像已发送，请查看手机屏幕。",
-
   "partition.title": "分区",
   "partition.subtitle": "查看每个 LUN 的 GPT，并通过 EDL 读取或写入单个分区。",
   "partition.readGpt": "读取分区表",
@@ -303,7 +292,6 @@
   "partition.selectFirst": "请先选择分区。",
   "partition.saveImage": "保存分区镜像",
   "partition.pickImage": "选择要写入的镜像：",
-
   "backup.title": "备份与恢复",
   "backup.subtitle": "将所有分区读取为原始镜像和可刷写 XML，需要时再恢复。",
   "backup.fullTitle": "完整 EDL 备份",
@@ -325,7 +313,6 @@
   "backup.pickFolder": "选择完整备份文件夹",
   "backup.restore": "恢复完整备份",
   "backup.restoreText": "备份 XML 中列出的所有分区都将写回手机。这是危险操作。\n\n是否继续？",
-
   "slot.title": "插槽管理",
   "slot.subtitle": "通过 ADB、fastboot 或 EDL 读取并切换当前 A/B 启动插槽。",
   "slot.currentTitle": "当前插槽",
@@ -347,7 +334,6 @@
   "slot.needRoot": "从 Android 切换插槽需要 Root。请改用 fastboot 或 EDL。",
   "slot.needMode": "请以 Android、fastboot 或 EDL 模式连接手机后再切换插槽。",
   "slot.confirm": "将插槽 {0} 设为活动启动插槽？",
-
   "qcn.title": "QCN / 基带",
   "qcn.subtitle": "通过高通诊断端口备份或恢复基带校准（QCN）数据。",
   "qcn.diagTitle": "诊断模式",
@@ -371,7 +357,6 @@
   "qcn.open": "选择 QCN 备份",
   "qcn.restoreTitle": "恢复 QCN",
   "qcn.restoreText": "写入 QCN 会更改基带校准和 IMEI 相关设置。请仅使用来自这台手机的备份。\n\n是否继续？",
-
   "tools.title": "工具",
   "tools.subtitle": "已连接手机的重启辅助、屏幕镜像和维护操作。",
   "tools.rebootTitle": "重启模式",
@@ -402,7 +387,6 @@
   "tools.wipeTitle": "恢复出厂设置",
   "tools.wipeText": "应用将写入 misc 清除数据标志。手机下次启动时会恢复出厂设置。\n\n是否继续？",
   "tools.firehoseSent": "引导程序已发送。设备处于 Firehose 模式，请通过分区操作进行配置。",
-
   "driver.title": "驱动",
   "driver.subtitle": "安装内置的高通 QDLoader 9008 驱动，并准备测试签名。",
   "driver.statusTitle": "系统状态",
@@ -438,7 +422,6 @@
   "driver.testSigningText": "这将通过 bcdedit 修改 Windows 启动配置，需要重启。安装驱动后可以再次关闭。",
   "driver.rebootTitle": "重启 Windows",
   "driver.rebootText": "Windows 将在 10 秒后重启以应用驱动/测试签名更改。请先保存工作。",
-
   "settings.title": "设置",
   "settings.subtitle": "应用语言、外观、文件夹和诊断信息。",
   "settings.appearanceTitle": "外观",
@@ -468,7 +451,6 @@
   "settings.noteTitle": "原生编排",
   "settings.noteText": "所有操作均在本地执行。可执行文件旁的 payload 文件夹包含工具和固件资源。",
   "settings.pickBackup": "选择备份文件夹",
-
   "logs.title": "应用日志",
   "logs.count": "日志条数：",
   "logs.copy": "复制",
@@ -478,7 +460,6 @@
   "logs.hide": "隐藏实时日志",
   "logs.toggle": "显示或隐藏实时日志",
   "logs.copied": "日志已复制到剪贴板。",
-
   "prompt.fastboot.title": "需要 Fastboot",
   "prompt.fastboot.text": "请将手机进入 bootloader (fastboot) 模式，连接 USB，然后点击“是”重新扫描。",
   "prompt.edl.title": "进入 EDL (9008) 模式",
@@ -487,13 +468,11 @@
   "prompt.edl.fastboot": "手机将从 fastboot 重启到 EDL (9008)。点击“是”继续。",
   "prompt.edl.manual.title": "等待 9008",
   "prompt.edl.manual.text": "请现在将手机进入 EDL (9008) 模式（通常为：关机，按住音量加 + 音量减并连接 USB）。\n\n点击“是”扫描高通 9008 端口。",
-
   "error.selectModel": "请先选择机型。",
   "error.noEdlPort": "未找到高通 9008 (EDL) 端口。请将手机进入 EDL 模式并安装 QDLoader 驱动。",
   "error.noDiagPort": "未找到诊断 (Diag) 端口。请启用 USB 调试，然后使用“启用诊断模式”，或拨号 *#*#2846579#*#* 并选择诊断 USB 模式。",
   "error.edlTimeout": "等待 9008 端口超时。请检查 USB 线和 QDLoader 驱动。",
   "busy.message": "另一个操作正在运行。请等待其完成或取消。",
-
   "op.unlock": "解锁引导程序",
   "op.lock": "锁定引导程序",
   "op.fullFlash": "EDL 全量刷机",
@@ -522,5 +501,40 @@
   "op.enableTestSigning": "启用测试签名",
   "op.disableTestSigning": "关闭测试签名",
   "reboot.needDevice": "未连接手机。请以 Android、fastboot 或 EDL 模式连接。",
-  "scrcpy.needAdb": "请以 Android 模式连接手机并启用 USB 调试。"
+  "scrcpy.needAdb": "请以 Android 模式连接手机并启用 USB 调试。",
+  "variant.title": "一键改定制",
+  "variant.subtitle": "修改 ztecfg 分区中的 32 字节版本标识，对应原版菜单第 21 项。",
+  "variant.listTitle": "可选版本",
+  "variant.listText": "表格来自 res\\<product>\\variantflag.csv。定制主题仅在本机型官方固件下生效。",
+  "variant.applyButton": "写入所选版本",
+  "variant.applyTitle": "一键改定制",
+  "variant.applyText": "将替换设备 {0} 的 ztecfg 分区中 32 字节版本标识。\n\n· 不需要解锁 BL，不改变设备 SN。\n· 定制主题仅在官方固件下生效。\n· 本操作可能需要清除数据，版本错误可能导致开机循环。\n· 写入前会先备份完整的 ztecfg 分区。\n\n要写入的版本：{1}（{2}）\n\n继续？",
+  "variant.unsupported": "本机型 payload 中没有版本表（res\\<product>\\variantflag.csv）。",
+  "variant.selectModel": "请先选择机型。",
+  "variant.supported": "本机型共有 {0} 个可选版本。",
+  "variant.pickVariant": "请选择要写入的版本。",
+  "variant.unknownText": "设备当前版本代码为 '{0}'，不在本机型的版本表中。\n\n未向设备写入任何内容。ztecfg 备份：{1}",
+  "variant.doneTitle": "版本已写入",
+  "variant.doneText": "版本 '{0}' 已写入 ztecfg。\n\n原值：{1}\n备份：{2}\n\n设备将重启进入系统。定制主题可能需要清除数据后才会出现。",
+  "variant.doneStatus": "版本已写入：{0}",
+  "variant.modelTitle": "已选机型",
+  "variant.currentTitle": "当前版本（上次操作）",
+  "variant.backupNote": "每次写入前都会将完整的 ztecfg 镜像保存到备份文件夹。",
+  "variant.warningTitle": "操作前请阅读",
+  "variant.warningText": "本操作不解锁 BL、不改 SN，但会写入系统分区。版本错误可能变砖，切换可能清除数据。之后请只刷本机型官方固件。",
+  "variant.aboutTitle": "工作原理",
+  "variant.aboutText": "应用在 EDL 模式下读取 ztecfg 分区，先备份，再修改偏移 4320 处的 32 字节，然后写回分区。使用 res\\<product>\\devprg 中的 EDL 编程器，因此设备需要进入 9008 模式。",
+  "variant.duplicateHex": "与本表中另一版本取值相同",
+  "variant.flag.GEN_CN": "国行普通版",
+  "variant.flag.GEN_NON_EEA": "欧版普通版（非 EEA）",
+  "variant.flag.GEN_EU": "欧版",
+  "variant.flag.IP_VG_CN": "国行星空典藏版",
+  "variant.flag.GEN_PRO_CN": "摄影师版",
+  "variant.flag.IP_LTY_CN": "国行洛天依版",
+  "variant.flag.UNI_CN": "国行星空典藏版（NX736J）",
+  "variant.flag.GEN_NY_CN": "国行龙年限定版",
+  "variant.flag.IP_TF_CN": "国行大黄蜂版",
+  "variant.flag.IP_MC_CN": "国行鸣潮版（樿）",
+  "variant.flag.IP_PB_CN": "国行臻金版",
+  "variant.flag.IP_MC_W_CN": "国行鸣潮版（千咲）"
 }

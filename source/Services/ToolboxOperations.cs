@@ -84,6 +84,17 @@ public sealed class FullBackupManifest
 
 public sealed record BackupProgress(double Percent, string Message);
 
+/// <summary>Result of a variant-flag change: what was read from the phone and what was written.</summary>
+public sealed record VariantChangeResult(string PreviousCode, string TargetCode, string BackupFile);
+
+/// <summary>Thrown when the variant currently stored in ztecfg is not listed in the model table.</summary>
+public sealed class UnknownVariantException(string code, string backupFile)
+    : Exception($"The current variant '{code}' is not listed in variantflag.csv.")
+{
+    public string Code { get; } = code;
+    public string BackupFile { get; } = backupFile;
+}
+
 public sealed class ToolboxOperations
 {
     private readonly PayloadPaths _paths;
@@ -678,6 +689,8 @@ public sealed class ToolboxOperations
             "NX779J" => ("Littlenine", "8gen3"),
             "NX789J" => ("anonymous1", "8e"),
             "NX737J" => ("anonymous1", "8e"),
+            "NX733J" => ("anonymous1", "8e"),
+            "NX799J" => ("anonymous1", "8e"),
             "NP05J" => ("anonymous1", "8e"),
             _ => throw new InvalidOperationException("No AVB exploit is mapped for " + product)
         };
@@ -882,6 +895,56 @@ public sealed class ToolboxOperations
         if (!File.Exists(empty)) throw new FileNotFoundException("efisp_empty.img is missing.", empty);
         await WritePartitionAsync(session, efisp, empty, ct);
         _log.Success("tools", "efisp partition cleared.");
+    }
+
+    /// <summary>
+    /// Applies a "custom variant" (branded firmware edition) to the phone: reads the
+    /// <c>ztecfg</c> partition, backs it up, replaces the 32-byte variant identifier at
+    /// offset 4320 and writes the partition back. Mirrors menu item 21 of 1.3.1.
+    /// </summary>
+    public async Task<VariantChangeResult> ChangeVariantFlagAsync(EdlSession session, ToolboxModel model,
+        VariantFlagEntry target, IReadOnlyCollection<string>? knownCodes, IProgress<BackupProgress>? progress,
+        CancellationToken ct)
+    {
+        if (target.Bytes.Length != VariantFlagService.FlagLength)
+            throw new ArgumentException("The selected variant is not a 32-byte identifier.", nameof(target));
+
+        progress?.Report(new BackupProgress(5, "Reading the partition table..."));
+        var tables = await ReadPartitionMapAsync(session, ct);
+        var ztecfg = FindPartition(tables, "ztecfg")
+                     ?? throw new InvalidOperationException(
+                         "This device has no ztecfg partition, so the variant cannot be changed.");
+
+        if (ztecfg.SizeBytes < VariantFlagService.FlagOffset + VariantFlagService.FlagLength)
+            throw new InvalidOperationException(
+                $"The ztecfg partition is too small ({ztecfg.SizeBytes} bytes) for the variant offset.");
+
+        var workImage = Path.Combine(session.WorkDirectory, "ztecfg.img");
+        progress?.Report(new BackupProgress(15, "Reading the ztecfg partition..."));
+        await _edl.ReadPartitionAsync(session.Port, session.Memory, ztecfg.Name, ztecfg.Lun,
+            ztecfg.StartSector, ztecfg.SectorCount, workImage, session.WorkDirectory, ct);
+
+        var folder = _paths.CreateBackupFolder(model.Product + "_variantflag");
+        var backup = Path.Combine(folder, $"ztecfg_{DateTime.Now:yyyyMMdd_HHmmss}.img");
+        File.Copy(workImage, backup, overwrite: true);
+        _log.Success("variant", "ztecfg backup: " + backup);
+
+        var previous = VariantFlagService.ReadFlag(workImage);
+        _log.Info("variant", $"Current variant flag: '{previous}'");
+
+        if (knownCodes is not null && !string.IsNullOrWhiteSpace(previous)
+            && !knownCodes.Any(c => c.Equals(previous, StringComparison.OrdinalIgnoreCase)))
+            throw new UnknownVariantException(previous, backup);
+
+        progress?.Report(new BackupProgress(70, "Writing the new variant flag..."));
+        VariantFlagService.WriteFlag(workImage, target);
+
+        progress?.Report(new BackupProgress(80, "Flashing the ztecfg partition..."));
+        await WritePartitionAsync(session, ztecfg, workImage, ct);
+        _log.Success("variant", $"Variant changed: '{previous}' -> '{target.Code}'.");
+
+        progress?.Report(new BackupProgress(100, "Variant written. Reboot the phone."));
+        return new VariantChangeResult(previous, target.Code, backup);
     }
 
     public async Task ApplyWipeDataFlagAsync(EdlSession session, CancellationToken ct)

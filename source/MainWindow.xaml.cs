@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
@@ -194,6 +194,7 @@ public partial class MainWindow : Window
         Add("overview", "Group.Device", "\uE80F", "#5E5CE6");
         Add("unlock", "Group.Device", "\uE785", "#30B0C7");
         Add("root", "Group.Device", "\uE90F", "#AF52DE");
+        Add("variant", "Group.Device", "\uE790", "#FF375F");
 
         Add("flash", "Group.Flash", "\uE896", "#0A84FF");
         Add("recovery", "Group.Flash", "\uE777", "#34C759");
@@ -318,6 +319,7 @@ public partial class MainWindow : Window
         "overview" => new OverviewView(),
         "unlock" => new UnlockView(),
         "root" => new RootView(),
+        "variant" => new VariantView(),
         "flash" => new FlashView(),
         "recovery" => new RecoveryView(),
         "partition" => new PartitionView(),

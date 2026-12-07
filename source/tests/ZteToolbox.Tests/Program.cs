@@ -13,8 +13,10 @@ internal static class Program
         {
             ("XML plan selects exactly rawprogram/patch files", XmlPlanAsync),
             ("Synthetic GPT: alternate LBA, CRC and vbmeta_a removal", GptAsync),
-            ("flashabl unlock on PQ83A01 slot b with fake EDL", UnlockFlashablAsync),
-            ("Failed frp write leaves manifest and pending marker", FailedUnlockAsync)
+            ("flashabl unlock on NX769J slot b with fake EDL", UnlockFlashablAsync),
+            ("Failed frp write leaves manifest and pending marker", FailedUnlockAsync),
+            ("Model database exposes the 1.3.1 models and PQ83A01 alias", ModelDatabaseAsync),
+            ("Variant table parses and patches ztecfg at offset 4320", VariantFlagAsync)
         };
 
         var failures = 0;
@@ -162,11 +164,11 @@ internal static class Program
     private static async Task UnlockFlashablAsync()
     {
         using var env = new TestEnvironment();
-        var model = env.LoadPq83A01();
-        TestAssert.Equal("flashabl", model.BlPlan, "PQ83A01 unlock scheme");
-        TestAssert.True(model.IsAB, "PQ83A01 is A/B");
-        TestAssert.Equal("ab_rec", model.ParLayout, "PQ83A01 partition layout");
-        TestAssert.Equal("init_boot", model.BootPartition, "PQ83A01 boot partition");
+        var model = env.LoadRedMagic9();
+        TestAssert.Equal("flashabl", model.BlPlan, "NX769J unlock scheme");
+        TestAssert.True(model.IsAB, "NX769J is A/B");
+        TestAssert.Equal("ab_rec", model.ParLayout, "NX769J partition layout");
+        TestAssert.Equal("init_boot", model.BootPartition, "NX769J boot partition");
 
         var session = env.NewSession();
         var manifest = await env.Operations.PrepareUnlockAsync(
@@ -227,7 +229,7 @@ internal static class Program
     {
         using var env = new TestEnvironment();
         env.Process.FailFrpWrite = true;
-        var model = env.LoadPq83A01();
+        var model = env.LoadRedMagic9();
         var session = env.NewSession();
 
         await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
@@ -251,6 +253,87 @@ internal static class Program
             "abl write was attempted");
         TestAssert.True(env.Process.Writes.Any(w => w.FileName == "frp_unlock.img"),
             "frp write was attempted");
+    }
+
+    private static Task ModelDatabaseAsync()
+    {
+        using var env = new TestEnvironment();
+        var database = new ModelDatabase(env.Paths, env.Log);
+
+        foreach (var product in new[] { "NX711J", "NX721J", "NX769J", "NX733J", "NX799J" })
+        {
+            var model = database.Find(product);
+            TestAssert.True(model is not null, product + " is present in dev.csv");
+            TestAssert.Equal(product, model!.Product, product + " product code");
+            TestAssert.False(string.IsNullOrWhiteSpace(model.EnglishName), product + " has an English name");
+        }
+
+        // 1.3.1 reversed the alias direction: the raw PQ83A01 code belongs to RedMagic 9.
+        var redMagic = database.Find("PQ83A01");
+        TestAssert.True(redMagic is not null, "PQ83A01 alias resolves");
+        TestAssert.Equal("NX769J", redMagic!.Product, "PQ83A01 alias -> NX769J");
+
+        TestAssert.Equal("NX733J", database.Find("NX736J")?.Product, "NX736J alias -> NX733J");
+        TestAssert.Equal("NX733J", database.Find("NX733J_NY")?.Product, "NX733J_NY alias -> NX733J");
+        TestAssert.Equal("NX711J", database.Find("NX712J")?.Product, "NX712J alias -> NX711J");
+        TestAssert.Equal("NX711J", database.Find("PQ82A01")?.Product, "PQ82A01 alias -> NX711J");
+
+        TestAssert.True(database.Models.Count >= 39, "at least 39 models are loaded");
+        TestAssert.True(database.Find("NX721J")!.IsAB, "NX721J is A/B");
+        TestAssert.Equal("avb", database.Find("NX799J")!.BlPlan, "NX799J unlock scheme");
+        TestAssert.Equal("efisp", database.Find("NX809J")!.BlPlan, "NX809J unlock scheme");
+
+        foreach (var model in database.Models)
+            TestAssert.True(env.Paths.ProgrammerPath(model.Product) is not null,
+                "EDL programmer is missing for " + model.Product);
+
+        return Task.CompletedTask;
+    }
+
+    private static Task VariantFlagAsync()
+    {
+        using var env = new TestEnvironment();
+        var database = new ModelDatabase(env.Paths, env.Log);
+
+        var z60 = database.Find("NX721J")!;
+        TestAssert.True(env.VariantFlags.Supports(z60), "NX721J has a variant table");
+        var entries = env.VariantFlags.Load(z60);
+        TestAssert.Equal(3, entries.Count, "NX721J variant count");
+
+        var starry = VariantFlagService.FindByCode(entries, "IP_VG_CN");
+        TestAssert.True(starry is not null, "IP_VG_CN is listed");
+        TestAssert.Equal(32, starry!.Bytes.Length, "variant identifier is 32 bytes");
+        TestAssert.Equal("IP_VG_CN", starry.AsciiCode, "the hex value decodes to the code");
+        TestAssert.Equal("IP_VG_CN", VariantFlagService.FindByCode(entries, "ip_vg_cn")!.Code,
+            "codes are matched case-insensitively");
+
+        var magic9 = database.Find("NX769J")!;
+        var magicEntries = env.VariantFlags.Load(magic9);
+        TestAssert.Equal(4, magicEntries.Count, "NX769J variant count");
+        TestAssert.True(magicEntries.Any(e => e.HasDuplicateHex),
+            "duplicate hex values in the stock NX769J table are flagged");
+
+        var plain = database.Find("P636A01")!;
+        TestAssert.False(env.VariantFlags.Supports(plain), "P636A01 has no variant table");
+        TestAssert.Equal(0, env.VariantFlags.Load(plain).Count, "missing table yields no entries");
+
+        // Round trip: write the 32-byte identifier at offset 4320 of a ztecfg image.
+        var image = Path.Combine(env.Root, "ztecfg.img");
+        File.WriteAllBytes(image, new byte[8192]);
+        VariantFlagService.WriteFlag(image, starry);
+        TestAssert.Equal("IP_VG_CN", VariantFlagService.ReadFlag(image), "written code reads back");
+        var bytes = File.ReadAllBytes(image);
+        TestAssert.Equal((byte)'I', bytes[VariantFlagService.FlagOffset], "byte at the flag offset");
+        TestAssert.Equal((byte)0, bytes[VariantFlagService.FlagOffset + VariantFlagService.FlagLength],
+            "byte right after the flag is untouched");
+
+        TestAssert.True(VariantFlagService.FindByCode(entries, "NOPE_XX") is null, "unknown code is not matched");
+        TestAssert.False(VariantFlagService.TryParseHex("ZZ", out _), "invalid hex is rejected");
+        TestAssert.True(VariantFlagService.TryParseHex("47454E5F434E", out var padded), "short hex is padded");
+        TestAssert.Equal(32, padded.Length, "short hex is padded to 32 bytes");
+        TestAssert.Equal("GEN_CN", VariantFlagService.DecodeFlag(padded), "padded value decodes to GEN_CN");
+
+        return Task.CompletedTask;
     }
 
     private static int IndexOf(IReadOnlyList<WriteRecord> writes, string label, string fileName)

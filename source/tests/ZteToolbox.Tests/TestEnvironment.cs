@@ -16,6 +16,7 @@ public sealed class TestEnvironment : IDisposable
     public EdlService Edl { get; }
     public GptToolService Gpt { get; }
     public MagiskPatcher Magisk { get; }
+    public VariantFlagService VariantFlags { get; }
     public ToolboxOperations Operations { get; }
 
     public TestEnvironment(byte[]? gpt = null)
@@ -38,6 +39,7 @@ public sealed class TestEnvironment : IDisposable
         Edl = new EdlService(Process, Paths, Log);
         Gpt = new GptToolService(Process, Paths, Log);
         Magisk = new MagiskPatcher(Process, Paths, Log);
+        VariantFlags = new VariantFlagService(Paths, Log);
         Operations = new ToolboxOperations(Paths, Log, Adb, Fastboot, Edl, Gpt, Magisk, Process);
     }
 
@@ -48,11 +50,11 @@ public sealed class TestEnvironment : IDisposable
         return new EdlSession(41, EdlStorage.Ufs, work, "programmer.elf");
     }
 
-    public ToolboxModel LoadPq83A01()
+    public ToolboxModel LoadRedMagic9()
     {
         var database = new ModelDatabase(Paths, Log);
-        return database.Find("PQ83A01")
-               ?? throw new InvalidOperationException("PQ83A01 is missing from the test dev.csv.");
+        return database.Find("NX769J")
+               ?? throw new InvalidOperationException("NX769J is missing from the test dev.csv.");
     }
 
     public void Dispose()

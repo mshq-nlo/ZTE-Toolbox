@@ -70,12 +70,15 @@ public sealed class ModelDatabase
         AddAliases("P725A12", "P725A02");
         AddAliases("P768A02", "P768S01");
         AddAliases("NX729J", "NX729J-UN");
-        AddAliases("PQ83A01", "NX769J");
+        // 1.3.1 split the old PQ83A01 row into Z60 Ultra (NX721J) and RedMagic 9 (NX769J);
+        // the raw PQ83A01 product code belongs to RedMagic 9.
+        AddAliases("NX769J", "PQ83A01");
+        AddAliases("NX711J", "PQ82A01", "NX712J");
+        AddAliases("NX733J", "NX733J_NY", "NX736J");
         AddAliases("NP03J", "PQ83P01", "PQ83P02");
         AddAliases("NX741J", "PQ85A01");
         AddAliases("NP05J", "PQ84P01");
         AddAliases("NX789J", "PQ84A01");
-        AddAliases("NX737J", "NX799J");
         AddAliases("NX779J", "PQ83A06");
         AddAliases("NP02J", "K68");
 
@@ -111,11 +114,15 @@ public sealed class ModelDatabase
         ["NX709S"] = "RedMagic 7S Pro",
         ["NP02J"] = "Nubia Pad 3D II / RedMagic Tablet 3D Explorer",
         ["NX729J"] = "RedMagic 8 series (China / Global)",
-        ["PQ83A01"] = "Nubia Z60 Ultra / RedMagic 9 series",
+        ["NX711J"] = "ZTE Axon 60 Ultra / Nubia Z50 / Z50 Ultra / Z50S Pro / Z60S Pro",
+        ["NX721J"] = "Nubia Z60 Ultra (standard / photographer / starry)",
+        ["NX769J"] = "RedMagic 9 series",
         ["NX779J"] = "RedMagic 10 Air",
         ["NP03J"] = "Nubia Tablet Pro / RedMagic Gaming Tablet Pro",
-        ["NX789J"] = "Nubia Z70 Ultra / RedMagic 10 series",
-        ["NX737J"] = "Nubia Z70S Ultra / RedMagic 11 Air",
+        ["NX789J"] = "RedMagic 10 series",
+        ["NX733J"] = "Nubia Z70 Ultra (standard / New Year / Starry TD)",
+        ["NX737J"] = "Nubia Z70S Ultra Photographer Edition",
+        ["NX799J"] = "RedMagic 11 Air",
         ["NP05J"] = "RedMagic Gaming Tablet 3 Pro",
         ["NX809J"] = "RedMagic 11 series",
         ["NX741J"] = "Nubia Z80 Ultra"
@@ -124,6 +131,7 @@ public sealed class ModelDatabase
     private static readonly Dictionary<string, string> EnglishCpus = new(StringComparer.OrdinalIgnoreCase)
     {
         ["骁龙660"] = "Snapdragon 660",
+        ["骁龙7Gen1"] = "Snapdragon 7 Gen 1",
         ["骁龙765G"] = "Snapdragon 765G",
         ["骁龙768G"] = "Snapdragon 768G",
         ["骁龙820"] = "Snapdragon 820",

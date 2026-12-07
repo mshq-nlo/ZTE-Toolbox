@@ -15,3 +15,5 @@ source/payload/
 # Release artifacts
 *.7z
 *.zip
+build/
+.tmp/

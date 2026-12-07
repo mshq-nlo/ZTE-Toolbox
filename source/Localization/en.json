@@ -2,7 +2,6 @@
   "window.close": "Close",
   "window.minimize": "Minimize",
   "window.maximize": "Maximize / restore",
-
   "common.refresh": "Refresh",
   "common.scan": "Scan again",
   "common.openFolder": "Open folder",
@@ -16,11 +15,9 @@
   "common.notSupported": "Not supported",
   "common.yes": "Yes",
   "common.noGoBack": "No, go back",
-
   "sidebar.search": "Search settings",
   "sidebar.noResults": "No matching pages",
   "sidebar.language": "Language",
-
   "nav.overview": "Overview",
   "nav.unlock": "Unlock bootloader",
   "nav.root": "Magisk root",
@@ -34,12 +31,13 @@
   "nav.driver": "Drivers",
   "nav.settings": "Settings",
   "nav.logs": "Logs",
-
+  "nav.variant": "Firmware variant",
+  "page.variant.subtitle": "Switch the branded firmware edition (standard, collector, themed or global build)",
+  "op.variant": "Change firmware variant",
   "Group.Device": "Device",
   "Group.Flash": "Flash & repair",
   "Group.Connectivity": "Connectivity",
   "Group.System": "System",
-
   "page.overview.subtitle": "Status, model profile, and quick actions",
   "page.unlock.subtitle": "Unlock or lock the bootloader with a safety backup",
   "page.root.subtitle": "Patch boot with Magisk and flash it back",
@@ -53,7 +51,6 @@
   "page.driver.subtitle": "Install and verify the Qualcomm QDLoader driver",
   "page.settings.subtitle": "Language, folders, and application information",
   "page.logs.subtitle": "Full application log",
-
   "mode.none": "No device",
   "mode.adbRecovery": "ADB · Recovery",
   "mode.adbSideload": "ADB · Sideload",
@@ -77,7 +74,6 @@
   "device.rootClean": "No su binary or manager package detected.",
   "device.rootLockedConflict": "Root is active while the bootloader reports locked. This can be a spoofer or an engineering build.",
   "device.blConflict": "Bootloader signals conflict ({0}). Treat the state as unverified.",
-
   "model.none": "No model selected",
   "scheme.direct": "Direct fastboot",
   "scheme.flashabl": "EDL ABL exploit",
@@ -85,7 +81,6 @@
   "scheme.avb": "EDL AVB / UEFI exploit",
   "scheme.ailsa": "EDL ailsa II exploit",
   "scheme.none": "Bootloader unlock not supported",
-
   "status.scanning": "Scanning for connected devices…",
   "status.detected": "Detected: {0}",
   "status.noDevice": "No device detected. Connect a phone or put it into 9008 mode.",
@@ -97,7 +92,6 @@
   "status.edlReady": "EDL is ready. Storage: ",
   "status.fastbootLock": "Running fastboot flashing lock…",
   "status.fastbootUnlock": "Running fastboot flashing unlock…",
-
   "overview.connected": "CONNECTED DEVICE",
   "overview.mode": "MODE",
   "overview.android": "ANDROID",
@@ -123,7 +117,6 @@
   "overview.driver": "Install QDLoader driver",
   "overview.safety": "Before you flash",
   "overview.safetyText": "Always make a full EDL backup first. Flashing the wrong package or partition can permanently brick the phone. The app asks for confirmation before every destructive action.",
-
   "unlock.title": "Bootloader",
   "unlock.subtitle": "Unlock or lock the bootloader. The app creates a safety backup of every partition it modifies.",
   "unlock.schemeHint": "Detected unlock scheme",
@@ -190,7 +183,6 @@
   "unlock.pendingText": "A previous bootloader unlock was not completed. Restore the original partitions from the safety backup now?\n\nBackup: {0}",
   "unlock.pendingMissingFolder": "A previous bootloader unlock was not completed, but its backup folder is missing:\n\n{0}",
   "unlock.pendingMissingManifest": "A previous bootloader unlock was not completed, but unlock-backup.json is missing from:\n\n{0}",
-
   "root.title": "Magisk root",
   "root.subtitle": "Read the boot image, patch it with the bundled Magisk, and flash it back. Always keep the original image.",
   "root.step1": "1 · Original boot image",
@@ -229,7 +221,6 @@
   "root.flashDone": "The boot image was flashed. Reboot the phone to start Magisk.",
   "root.magiskInstalled": "Magisk was installed. Open the app and complete the additional setup.",
   "root.noBoot": "Boot partition not found.",
-
   "flash.title": "EDL full flash",
   "flash.subtitle": "Write a complete Qualcomm 9008 firmware package, including bootloader and system partitions.",
   "flash.packageTitle": "Firmware package",
@@ -254,7 +245,6 @@
   "flash.done": "Full flash completed. The phone is rebooting.",
   "flash.pickFolder": "Select a firmware folder",
   "flash.pickZip": "Select a firmware ZIP/7z",
-
   "recovery.title": "Recovery",
   "recovery.subtitle": "Flash TWRP into the recovery or boot partition, boot it temporarily, or inject it into a boot image.",
   "recovery.actionsTitle": "Recovery actions",
@@ -278,7 +268,6 @@
   "recovery.confirmText": "The current boot/recovery partition will be backed up first. The bootloader must be unlocked.\n\nContinue?",
   "recovery.done": "Recovery operation completed. Reboot to recovery manually if needed.",
   "recovery.booted": "The recovery image was sent. Check the phone screen.",
-
   "partition.title": "Partitions",
   "partition.subtitle": "Inspect the GPT of every LUN and read or write individual partitions through EDL.",
   "partition.readGpt": "Read partition table",
@@ -303,7 +292,6 @@
   "partition.selectFirst": "Select a partition first.",
   "partition.saveImage": "Save partition image",
   "partition.pickImage": "Select an image for ",
-
   "backup.title": "Backup & restore",
   "backup.subtitle": "Read every partition into raw images and flashable XML files, then restore when needed.",
   "backup.fullTitle": "Full EDL backup",
@@ -325,7 +313,6 @@
   "backup.pickFolder": "Select a full backup folder",
   "backup.restore": "Restore full backup",
   "backup.restoreText": "Every partition listed in the backup XML files will be written back to the phone. This is destructive.\n\nContinue?",
-
   "slot.title": "Slot manager",
   "slot.subtitle": "Read and switch the active A/B boot slot through ADB, fastboot, or EDL.",
   "slot.currentTitle": "Active slot",
@@ -347,7 +334,6 @@
   "slot.needRoot": "Root access is required to change the slot from Android. Use fastboot or EDL instead.",
   "slot.needMode": "Connect the phone in Android, fastboot, or EDL mode to switch slots.",
   "slot.confirm": "Make slot {0} the active boot slot?",
-
   "qcn.title": "QCN / modem",
   "qcn.subtitle": "Back up or restore the modem calibration (QCN) data through the Qualcomm diagnostic port.",
   "qcn.diagTitle": "Diagnostic mode",
@@ -371,7 +357,6 @@
   "qcn.open": "Select a QCN backup",
   "qcn.restoreTitle": "Restore QCN",
   "qcn.restoreText": "Writing QCN data changes modem calibration and IMEI-related settings. Use only a backup from this exact phone.\n\nContinue?",
-
   "tools.title": "Tools",
   "tools.subtitle": "Reboot helpers, screen mirroring, and maintenance operations for a connected phone.",
   "tools.rebootTitle": "Reboot modes",
@@ -402,7 +387,6 @@
   "tools.wipeTitle": "Factory reset",
   "tools.wipeText": "The app will write the misc data-wipe flag. The phone will factory-reset on the next boot.\n\nContinue?",
   "tools.firehoseSent": "Programmer sent. The device is in Firehose mode; configure it with a partition operation.",
-
   "driver.title": "Drivers",
   "driver.subtitle": "Install the bundled Qualcomm QDLoader 9008 driver and prepare test signing.",
   "driver.statusTitle": "System status",
@@ -438,7 +422,6 @@
   "driver.testSigningText": "This changes the Windows boot configuration with bcdedit. A reboot is required. You can turn it off again after installing the driver.",
   "driver.rebootTitle": "Restart Windows",
   "driver.rebootText": "Windows will restart in 10 seconds to apply the driver/test-signing change. Save your work first.",
-
   "settings.title": "Settings",
   "settings.subtitle": "Application language, appearance, folders, and diagnostics.",
   "settings.appearanceTitle": "Appearance",
@@ -468,7 +451,6 @@
   "settings.noteTitle": "Native orchestration",
   "settings.noteText": "Everything runs locally. The payload folder next to the executable contains the tools and firmware resources.",
   "settings.pickBackup": "Select the backup folder",
-
   "logs.title": "Application log",
   "logs.count": "Log entries: ",
   "logs.copy": "Copy",
@@ -478,7 +460,6 @@
   "logs.hide": "Hide live log",
   "logs.toggle": "Show or hide the live log",
   "logs.copied": "Log copied to the clipboard.",
-
   "prompt.fastboot.title": "Fastboot required",
   "prompt.fastboot.text": "Put the phone into bootloader (fastboot) mode, connect USB, and click Yes to scan again.",
   "prompt.edl.title": "Enter EDL (9008) mode",
@@ -487,13 +468,11 @@
   "prompt.edl.fastboot": "The phone will reboot from fastboot to EDL (9008). Click Yes to continue.",
   "prompt.edl.manual.title": "Waiting for 9008",
   "prompt.edl.manual.text": "Put the phone into EDL (9008) mode now (usually: power off, hold Volume Up + Volume Down while connecting USB).\n\nClick Yes to scan for the Qualcomm 9008 port.",
-
   "error.selectModel": "Select the device model first.",
   "error.noEdlPort": "No Qualcomm 9008 (EDL) port found. Put the phone into EDL mode and install the QDLoader driver.",
   "error.noDiagPort": "No diagnostic (Diag) port found. Enable USB debugging, then use 'Enable Diag mode' or dial *#*#2846579#*#* and select the diagnostic USB mode.",
   "error.edlTimeout": "Timed out waiting for the 9008 port. Check the USB cable and the QDLoader driver.",
   "busy.message": "Another operation is already running. Wait for it to finish or cancel it.",
-
   "op.unlock": "Unlock bootloader",
   "op.lock": "Lock bootloader",
   "op.fullFlash": "EDL full flash",
@@ -522,5 +501,40 @@
   "op.enableTestSigning": "Enable test signing",
   "op.disableTestSigning": "Disable test signing",
   "reboot.needDevice": "No phone is connected. Connect it in Android, fastboot, or EDL mode.",
-  "scrcpy.needAdb": "Connect the phone in Android mode with USB debugging enabled."
+  "scrcpy.needAdb": "Connect the phone in Android mode with USB debugging enabled.",
+  "variant.title": "Firmware variant",
+  "variant.subtitle": "Replaces the 32-byte variant identifier in the ztecfg partition, like menu item 21 of the original toolbox.",
+  "variant.listTitle": "Available variants",
+  "variant.listText": "The table comes from res\\<product>\\variantflag.csv. Branded themes only appear on the official firmware of this model.",
+  "variant.applyButton": "Write the selected variant",
+  "variant.applyTitle": "Change firmware variant",
+  "variant.applyText": "The 32-byte firmware variant identifier in the ztecfg partition of {0} will be replaced.\n\n· Bootloader unlock is NOT required and the device SN is NOT changed.\n· Branded themes only work on the official firmware for this model.\n· The operation can require a data wipe, and a wrong variant can cause a bootloop.\n· A full ztecfg backup is created in the backup folder first.\n\nVariant to write: {1} ({2})\n\nContinue?",
+  "variant.unsupported": "This model has no variant table in the payload (res\\<product>\\variantflag.csv).",
+  "variant.selectModel": "Select the phone model first.",
+  "variant.supported": "{0} variant(s) are available for this model.",
+  "variant.pickVariant": "Select the variant you want to write.",
+  "variant.unknownText": "The variant currently stored on the phone is '{0}', and it is not listed in the variant table of this model.\n\nNothing was written to the phone. The ztecfg backup is here: {1}",
+  "variant.doneTitle": "Variant written",
+  "variant.doneText": "The variant '{0}' was written to ztecfg.\n\nPrevious value: {1}\nBackup: {2}\n\nThe phone will now reboot into the system. The branded theme may require a data wipe to appear.",
+  "variant.doneStatus": "Variant written: {0}",
+  "variant.modelTitle": "Selected model",
+  "variant.currentTitle": "Current variant (last operation)",
+  "variant.backupNote": "A full ztecfg image is saved to the backup folder before every write.",
+  "variant.warningTitle": "Read before changing the variant",
+  "variant.warningText": "This does not unlock the bootloader and does not change the SN, but it writes a system partition. A wrong variant can soft-brick the phone, and the change may wipe user data. Flash only official firmware afterwards.",
+  "variant.aboutTitle": "How it works",
+  "variant.aboutText": "The app reads the ztecfg partition in EDL mode, backs it up, replaces the 32 bytes at offset 4320 and writes the partition back. The EDL programmer from res\\<product>\\devprg is used, so the phone must enter 9008 mode.",
+  "variant.duplicateHex": "same value as another variant in this table",
+  "variant.flag.GEN_CN": "China · standard (GEN_CN)",
+  "variant.flag.GEN_NON_EEA": "Global · standard, non-EEA (GEN_NON_EEA)",
+  "variant.flag.GEN_EU": "Europe (GEN_EU)",
+  "variant.flag.IP_VG_CN": "China · Starry Collector Edition (IP_VG_CN)",
+  "variant.flag.GEN_PRO_CN": "China · Photographer Edition (GEN_PRO_CN)",
+  "variant.flag.IP_LTY_CN": "China · Luo Tianyi Edition (IP_LTY_CN)",
+  "variant.flag.UNI_CN": "China · Starry Collector Edition, NX736J (UNI_CN)",
+  "variant.flag.GEN_NY_CN": "China · Year of the Dragon Edition (GEN_NY_CN)",
+  "variant.flag.IP_TF_CN": "China · Bumblebee Edition (IP_TF_CN)",
+  "variant.flag.IP_MC_CN": "China · Wuthering Waves · Camellya Edition (IP_MC_CN)",
+  "variant.flag.IP_PB_CN": "China · Gold Edition (IP_PB_CN)",
+  "variant.flag.IP_MC_W_CN": "China · Wuthering Waves · Chisa Edition (IP_MC_W_CN)"
 }

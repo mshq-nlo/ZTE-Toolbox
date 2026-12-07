@@ -2,7 +2,6 @@
   "window.close": "Закрыть",
   "window.minimize": "Свернуть",
   "window.maximize": "Развернуть / восстановить",
-
   "common.refresh": "Обновить",
   "common.scan": "Сканировать снова",
   "common.openFolder": "Открыть папку",
@@ -16,11 +15,9 @@
   "common.notSupported": "Не поддерживается",
   "common.yes": "Да",
   "common.noGoBack": "Нет, вернуться",
-
   "sidebar.search": "Поиск настроек",
   "sidebar.noResults": "Страницы не найдены",
   "sidebar.language": "Язык",
-
   "nav.overview": "Обзор",
   "nav.unlock": "Разблокировка загрузчика",
   "nav.root": "Root Magisk",
@@ -34,12 +31,13 @@
   "nav.driver": "Драйверы",
   "nav.settings": "Настройки",
   "nav.logs": "Журналы",
-
+  "nav.variant": "Вариант прошивки",
+  "page.variant.subtitle": "Смена брендового варианта прошивки (обычный, коллекционный, тематический или глобальный)",
+  "op.variant": "Смена варианта прошивки",
   "Group.Device": "Устройство",
   "Group.Flash": "Прошивка и ремонт",
   "Group.Connectivity": "Подключение",
   "Group.System": "Система",
-
   "page.overview.subtitle": "Состояние, профиль модели и быстрые действия",
   "page.unlock.subtitle": "Разблокировка или блокировка загрузчика с резервной копией",
   "page.root.subtitle": "Патчинг boot через Magisk и обратная прошивка",
@@ -53,7 +51,6 @@
   "page.driver.subtitle": "Установка и проверка драйвера Qualcomm QDLoader",
   "page.settings.subtitle": "Язык, папки и сведения о приложении",
   "page.logs.subtitle": "Полный журнал приложения",
-
   "mode.none": "Нет устройства",
   "mode.adbRecovery": "ADB · Recovery",
   "mode.adbSideload": "ADB · Sideload",
@@ -77,7 +74,6 @@
   "device.rootClean": "su или пакет менеджера не обнаружены.",
   "device.rootLockedConflict": "Root активен, но загрузчик сообщает о блокировке. Это может быть спуфер или инженерная сборка.",
   "device.blConflict": "Сигналы загрузчика противоречат друг другу ({0}). Считайте состояние неподтверждённым.",
-
   "model.none": "Модель не выбрана",
   "scheme.direct": "Прямой fastboot",
   "scheme.flashabl": "EDL ABL",
@@ -85,7 +81,6 @@
   "scheme.avb": "EDL AVB / UEFI",
   "scheme.ailsa": "EDL ailsa II",
   "scheme.none": "Разблокировка загрузчика не поддерживается",
-
   "status.scanning": "Поиск подключённых устройств…",
   "status.detected": "Обнаружено: {0}",
   "status.noDevice": "Устройство не обнаружено. Подключите телефон или переведите его в режим 9008.",
@@ -97,7 +92,6 @@
   "status.edlReady": "EDL готов. Накопитель: ",
   "status.fastbootLock": "Выполняется fastboot flashing lock…",
   "status.fastbootUnlock": "Выполняется fastboot flashing unlock…",
-
   "overview.connected": "ПОДКЛЮЧЁННОЕ УСТРОЙСТВО",
   "overview.mode": "РЕЖИМ",
   "overview.android": "ANDROID",
@@ -123,7 +117,6 @@
   "overview.driver": "Установить драйвер QDLoader",
   "overview.safety": "Перед прошивкой",
   "overview.safetyText": "Всегда сначала делайте полную резервную копию EDL. Неверный пакет или раздел может навсегда превратить телефон в «кирпич». Приложение запрашивает подтверждение перед каждым опасным действием.",
-
   "unlock.title": "Загрузчик",
   "unlock.subtitle": "Разблокировка или блокировка загрузчика. Приложение сначала создаёт резервную копию изменяемых разделов.",
   "unlock.schemeHint": "Обнаруженная схема разблокировки",
@@ -190,7 +183,6 @@
   "unlock.pendingText": "Прошлая разблокировка загрузчика не была завершена. Восстановить оригинальные разделы из резервной копии сейчас?\n\nРезервная копия: {0}",
   "unlock.pendingMissingFolder": "Прошлая разблокировка не была завершена, но папка резервной копии отсутствует:\n\n{0}",
   "unlock.pendingMissingManifest": "Прошлая разблокировка не была завершена, но файл unlock-backup.json отсутствует в папке:\n\n{0}",
-
   "root.title": "Root через Magisk",
   "root.subtitle": "Прочитайте boot-образ, пропатчите его встроенным Magisk и прошейте обратно. Всегда сохраняйте оригинал.",
   "root.step1": "1 · Оригинальный boot-образ",
@@ -229,7 +221,6 @@
   "root.flashDone": "Boot-образ прошит. Перезагрузите телефон, чтобы запустить Magisk.",
   "root.magiskInstalled": "Magisk установлен. Откройте приложение и завершите настройку.",
   "root.noBoot": "Раздел boot не найден.",
-
   "flash.title": "Полная прошивка EDL",
   "flash.subtitle": "Запись полного пакета прошивки Qualcomm 9008, включая загрузчик и системные разделы.",
   "flash.packageTitle": "Пакет прошивки",
@@ -254,7 +245,6 @@
   "flash.done": "Полная прошивка завершена. Телефон перезагружается.",
   "flash.pickFolder": "Выберите папку прошивки",
   "flash.pickZip": "Выберите ZIP/7z прошивки",
-
   "recovery.title": "Recovery",
   "recovery.subtitle": "Прошейте TWRP в recovery или boot, загрузите временно либо внедрите в boot-образ.",
   "recovery.actionsTitle": "Операции Recovery",
@@ -278,7 +268,6 @@
   "recovery.confirmText": "Сначала будет сохранена копия текущего boot/recovery. Загрузчик должен быть разблокирован.\n\nПродолжить?",
   "recovery.done": "Операция Recovery завершена. При необходимости перезагрузитесь в Recovery вручную.",
   "recovery.booted": "Образ Recovery отправлен. Проверьте экран телефона.",
-
   "partition.title": "Разделы",
   "partition.subtitle": "Просмотр GPT каждого LUN и чтение или запись отдельных разделов через EDL.",
   "partition.readGpt": "Прочитать таблицу разделов",
@@ -303,7 +292,6 @@
   "partition.selectFirst": "Сначала выберите раздел.",
   "partition.saveImage": "Сохранить образ раздела",
   "partition.pickImage": "Выберите образ для ",
-
   "backup.title": "Резервное копирование",
   "backup.subtitle": "Чтение всех разделов в raw-образы и XML для прошивки, затем восстановление при необходимости.",
   "backup.fullTitle": "Полная резервная копия EDL",
@@ -325,7 +313,6 @@
   "backup.pickFolder": "Выберите папку полной копии",
   "backup.restore": "Восстановить полную копию",
   "backup.restoreText": "Все разделы из XML-файлов копии будут записаны обратно в телефон. Это опасная операция.\n\nПродолжить?",
-
   "slot.title": "Менеджер слотов",
   "slot.subtitle": "Просмотр и переключение активного слота A/B через ADB, fastboot или EDL.",
   "slot.currentTitle": "Активный слот",
@@ -347,7 +334,6 @@
   "slot.needRoot": "Для смены слота из Android нужен root. Используйте fastboot или EDL.",
   "slot.needMode": "Подключите телефон в режиме Android, fastboot или EDL для смены слота.",
   "slot.confirm": "Сделать слот {0} активным слотом загрузки?",
-
   "qcn.title": "QCN / модем",
   "qcn.subtitle": "Резервное копирование и восстановление калибровки модема (QCN) через диагностический порт Qualcomm.",
   "qcn.diagTitle": "Диагностический режим",
@@ -371,7 +357,6 @@
   "qcn.open": "Выберите копию QCN",
   "qcn.restoreTitle": "Восстановление QCN",
   "qcn.restoreText": "Запись QCN изменит калибровку модема и параметры, связанные с IMEI. Используйте только копию с этого телефона.\n\nПродолжить?",
-
   "tools.title": "Инструменты",
   "tools.subtitle": "Перезагрузка, зеркалирование экрана и обслуживание подключённого телефона.",
   "tools.rebootTitle": "Режимы перезагрузки",
@@ -402,7 +387,6 @@
   "tools.wipeTitle": "Сброс к заводским настройкам",
   "tools.wipeText": "Приложение запишет флаг очистки данных в misc. При следующей загрузке телефон сбросится к заводским настройкам.\n\nПродолжить?",
   "tools.firehoseSent": "Программатор отправлен. Устройство в режиме Firehose; настройте его операцией с разделами.",
-
   "driver.title": "Драйверы",
   "driver.subtitle": "Установка встроенного драйвера Qualcomm QDLoader 9008 и подготовка тестовой подписи.",
   "driver.statusTitle": "Состояние системы",
@@ -438,7 +422,6 @@
   "driver.testSigningText": "Это изменит конфигурацию загрузки Windows через bcdedit. Требуется перезагрузка. После установки драйвера настройку можно отключить.",
   "driver.rebootTitle": "Перезагрузка Windows",
   "driver.rebootText": "Windows перезагрузится через 10 секунд, чтобы применить изменение драйвера/подписи. Сначала сохраните работу.",
-
   "settings.title": "Настройки",
   "settings.subtitle": "Язык приложения, внешний вид, папки и диагностика.",
   "settings.appearanceTitle": "Внешний вид",
@@ -468,7 +451,6 @@
   "settings.noteTitle": "Нативное управление",
   "settings.noteText": "Всё выполняется локально. Папка payload рядом с исполняемым файлом содержит инструменты и ресурсы прошивки.",
   "settings.pickBackup": "Выберите папку резервных копий",
-
   "logs.title": "Журнал приложения",
   "logs.count": "Записей в журнале: ",
   "logs.copy": "Копировать",
@@ -478,7 +460,6 @@
   "logs.hide": "Скрыть журнал",
   "logs.toggle": "Показать или скрыть журнал",
   "logs.copied": "Журнал скопирован в буфер обмена.",
-
   "prompt.fastboot.title": "Требуется Fastboot",
   "prompt.fastboot.text": "Переведите телефон в режим bootloader (fastboot), подключите USB и нажмите «Да» для повторного поиска.",
   "prompt.edl.title": "Переход в режим EDL (9008)",
@@ -487,13 +468,11 @@
   "prompt.edl.fastboot": "Телефон перезагрузится из fastboot в EDL (9008). Нажмите «Да», чтобы продолжить.",
   "prompt.edl.manual.title": "Ожидание 9008",
   "prompt.edl.manual.text": "Переведите телефон в режим EDL (9008) сейчас (обычно: выключить, зажать Volume Up + Volume Down и подключить USB).\n\nНажмите «Да», чтобы найти порт Qualcomm 9008.",
-
   "error.selectModel": "Сначала выберите модель устройства.",
   "error.noEdlPort": "Порт Qualcomm 9008 (EDL) не найден. Переведите телефон в EDL и установите драйвер QDLoader.",
   "error.noDiagPort": "Диагностический порт (Diag) не найден. Включите отладку USB, затем используйте «Включить диагностику» или наберите *#*#2846579#*#* и выберите диагностический режим USB.",
   "error.edlTimeout": "Истекло время ожидания порта 9008. Проверьте USB-кабель и драйвер QDLoader.",
   "busy.message": "Уже выполняется другая операция. Дождитесь её завершения или отмените её.",
-
   "op.unlock": "Разблокировать загрузчик",
   "op.lock": "Заблокировать загрузчик",
   "op.fullFlash": "Полная прошивка EDL",
@@ -522,5 +501,40 @@
   "op.enableTestSigning": "Включение тестовой подписи",
   "op.disableTestSigning": "Отключение тестовой подписи",
   "reboot.needDevice": "Телефон не подключён. Подключите его в режиме Android, fastboot или EDL.",
-  "scrcpy.needAdb": "Подключите телефон в режиме Android с включённой отладкой USB."
+  "scrcpy.needAdb": "Подключите телефон в режиме Android с включённой отладкой USB.",
+  "variant.title": "Вариант прошивки",
+  "variant.subtitle": "Заменяет 32-байтный идентификатор варианта в разделе ztecfg — аналог пункта 21 оригинального тулбокса.",
+  "variant.listTitle": "Доступные варианты",
+  "variant.listText": "Таблица берётся из res\\<product>\\variantflag.csv. Фирменные темы работают только на официальной прошивке этой модели.",
+  "variant.applyButton": "Записать выбранный вариант",
+  "variant.applyTitle": "Смена варианта прошивки",
+  "variant.applyText": "32-байтный идентификатор варианта в разделе ztecfg устройства {0} будет заменён.\n\n· Разблокировка загрузчика НЕ требуется, SN устройства НЕ меняется.\n· Фирменные темы работают только на официальной прошивке этой модели.\n· Операция может потребовать очистки данных, а неверный вариант может привести к bootloop.\n· Полная резервная копия ztecfg создаётся заранее.\n\nВариант для записи: {1} ({2})\n\nПродолжить?",
+  "variant.unsupported": "Для этой модели в payload нет таблицы вариантов (res\\<product>\\variantflag.csv).",
+  "variant.selectModel": "Сначала выберите модель телефона.",
+  "variant.supported": "Для этой модели доступно вариантов: {0}.",
+  "variant.pickVariant": "Выберите вариант для записи.",
+  "variant.unknownText": "Сейчас в телефоне записан вариант '{0}', которого нет в таблице этой модели.\n\nВ телефон ничего не записано. Резервная копия ztecfg: {1}",
+  "variant.doneTitle": "Вариант записан",
+  "variant.doneText": "Вариант '{0}' записан в ztecfg.\n\nБыло: {1}\nРезервная копия: {2}\n\nТелефон сейчас перезагрузится в систему. Фирменная тема может потребовать очистки данных.",
+  "variant.doneStatus": "Вариант записан: {0}",
+  "variant.modelTitle": "Выбранная модель",
+  "variant.currentTitle": "Текущий вариант (последняя операция)",
+  "variant.backupNote": "Перед каждой записью полный образ ztecfg сохраняется в папку резервных копий.",
+  "variant.warningTitle": "Прочтите перед сменой варианта",
+  "variant.warningText": "Операция не разблокирует загрузчик и не меняет SN, но пишет системный раздел. Неверный вариант может привести к кирпичу, а смена может удалить данные. После смены шейте только официальную прошивку.",
+  "variant.aboutTitle": "Как это работает",
+  "variant.aboutText": "Приложение читает раздел ztecfg в режиме EDL, делает резервную копию, меняет 32 байта по смещению 4320 и записывает раздел обратно. Используется программатор из res\\<product>\\devprg, поэтому телефон должен войти в режим 9008.",
+  "variant.duplicateHex": "то же значение, что и другой вариант в этой таблице",
+  "variant.flag.GEN_CN": "Китай · обычный (GEN_CN)",
+  "variant.flag.GEN_NON_EEA": "Глобальный · обычный, не-EEA (GEN_NON_EEA)",
+  "variant.flag.GEN_EU": "Европа (GEN_EU)",
+  "variant.flag.IP_VG_CN": "Китай · Звёздное коллекционное издание (IP_VG_CN)",
+  "variant.flag.GEN_PRO_CN": "Китай · Издание для фотографов (GEN_PRO_CN)",
+  "variant.flag.IP_LTY_CN": "Китай · Издание Ло Тяньи (IP_LTY_CN)",
+  "variant.flag.UNI_CN": "Китай · Звёздное коллекционное, NX736J (UNI_CN)",
+  "variant.flag.GEN_NY_CN": "Китай · Год Дракона (GEN_NY_CN)",
+  "variant.flag.IP_TF_CN": "Китай · Издание Bumblebee (IP_TF_CN)",
+  "variant.flag.IP_MC_CN": "Китай · Wuthering Waves · издание Camellya (IP_MC_CN)",
+  "variant.flag.IP_PB_CN": "Китай · Золотое издание (IP_PB_CN)",
+  "variant.flag.IP_MC_W_CN": "Китай · Wuthering Waves · издание Chisa (IP_MC_W_CN)"
 }

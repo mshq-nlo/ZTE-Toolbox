@@ -40,12 +40,15 @@ public sealed class MainViewModel : ObservableObject
     private bool _secureBootEnabled;
     private bool _showLogPanel = true;
     private string _selectedTheme = ThemeService.Auto;
+    private VariantOption? _selectedVariantOption;
+    private string _currentVariantText = "—";
 
     public MainViewModel(AppServices services)
     {
         _s = services;
         CancelCommand = new RelayCommand(CancelOperation, () => IsBusy);
         RefreshCommand = new RelayCommand(() => _ = RefreshDeviceAsync(showStatus: true));
+        ApplyVariantCommand = new RelayCommand(() => _ = ApplyVariantFlagAsync(), () => CanApplyVariant && IsIdle);
         SelectedLanguage = services.Settings.Current.Language;
         _flashSource = services.Settings.Current.LastFlashFolder ?? "";
         _bootImagePath = services.Settings.Current.LastImageFolder ?? "";
@@ -81,7 +84,7 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<PartitionLocation> Partitions { get; } = [];
     public ObservableCollection<LogEntry> Logs => _s.Log.Entries;
     public string LogFolder => _s.Log.LogDirectory;
-    public string ApplicationVersion => "1.0.0";
+    public string ApplicationVersion => "2.0.0";
 
     public DeviceSnapshot Device
     {
@@ -117,7 +120,69 @@ public sealed class MainViewModel : ObservableObject
             OnPropertyChanged(nameof(CanUnlock));
             OnPropertyChanged(nameof(HasFlashSource));
             OnPropertyChanged(nameof(MismatchWarning));
+            ReloadVariantOptions();
+            OnPropertyChanged(nameof(HasVariantSupport));
+            OnPropertyChanged(nameof(CanApplyVariant));
         }
+    }
+
+    public ObservableCollection<VariantOption> VariantOptions { get; } = [];
+
+    public VariantOption? SelectedVariantOption
+    {
+        get => _selectedVariantOption;
+        set
+        {
+            if (!SetProperty(ref _selectedVariantOption, value)) return;
+            OnPropertyChanged(nameof(CanApplyVariant));
+            OnPropertyChanged(nameof(VariantDetailText));
+            ApplyVariantCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    public bool HasVariantSupport => _s.VariantFlags.Supports(SelectedModel);
+
+    public bool CanApplyVariant => HasVariantSupport && SelectedVariantOption is not null;
+
+    public string VariantSupportText => SelectedModel is null
+        ? L("variant.selectModel", "Select the phone model first.")
+        : HasVariantSupport
+            ? _s.Localization.Format("variant.supported", "{0} variant(s) are available for this model.", VariantOptions.Count)
+            : L("variant.unsupported", "This model has no variant table in the payload (res\\<product>\\variantflag.csv).");
+
+    public string CurrentVariantText
+    {
+        get => _currentVariantText;
+        private set => SetProperty(ref _currentVariantText, value);
+    }
+
+    public string VariantDetailText
+    {
+        get
+        {
+            if (SelectedVariantOption is null) return "";
+            var note = SelectedVariantOption.Note;
+            return string.IsNullOrWhiteSpace(note) ? SelectedVariantOption.Hex : SelectedVariantOption.Hex + "  ·  " + note;
+        }
+    }
+
+    private void ReloadVariantOptions()
+    {
+        VariantOptions.Clear();
+        SelectedVariantOption = null;
+
+        var entries = _s.VariantFlags.Load(SelectedModel);
+        foreach (var entry in entries)
+        {
+            var display = L("variant.flag." + entry.Code, entry.RawName);
+            var note = entry.HasDuplicateHex
+                ? L("variant.duplicateHex", "same value as another variant in this table")
+                : "";
+            VariantOptions.Add(new VariantOption(entry, display, note));
+        }
+
+        SelectedVariantOption = VariantOptions.FirstOrDefault();
+        OnPropertyChanged(nameof(VariantSupportText));
     }
 
     public PortInfo? SelectedPort
@@ -171,6 +236,7 @@ public sealed class MainViewModel : ObservableObject
             if (!SetProperty(ref _isBusy, value)) return;
             OnPropertyChanged(nameof(IsIdle));
             CancelCommand.RaiseCanExecuteChanged();
+            ApplyVariantCommand.RaiseCanExecuteChanged();
         }
     }
 
@@ -550,6 +616,7 @@ public sealed class MainViewModel : ObservableObject
     public void RefreshLocalizedProperties()
     {
         BuildThemeOptions();
+        ReloadVariantOptions();
         foreach (var name in new[]
                  {
                      nameof(DeviceStatusText), nameof(DeviceModeText), nameof(ModelSchemeText),
@@ -558,7 +625,8 @@ public sealed class MainViewModel : ObservableObject
                      nameof(LanguageDisplay), nameof(FlashSourceName), nameof(SelectedPartitionText),
                      nameof(ModelTitle), nameof(DeviceBootloaderText), nameof(DeviceBootloaderCheckText),
                      nameof(DeviceRootText), nameof(DeviceRootHint), nameof(DeviceFirmwareText),
-                     nameof(DeviceFirmwareHint), nameof(DeviceIntegrityWarning), nameof(SelectedTheme)
+                     nameof(DeviceFirmwareHint), nameof(DeviceIntegrityWarning), nameof(SelectedTheme),
+                     nameof(VariantSupportText), nameof(VariantDetailText), nameof(CurrentVariantText)
                  })
             OnPropertyChanged(name);
     }
@@ -579,6 +647,7 @@ public sealed class MainViewModel : ObservableObject
 
     public RelayCommand CancelCommand { get; }
     public RelayCommand RefreshCommand { get; }
+    public RelayCommand ApplyVariantCommand { get; }
 
     public void CancelOperation()
     {
@@ -1942,6 +2011,56 @@ public sealed class MainViewModel : ObservableObject
             return;
         var session = await OpenEdlSessionAsync(model, ct);
         await _s.Operations.ClearEfispAsync(session, ct);
+        await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+    });
+
+    public Task ApplyVariantFlagAsync() => ExecuteAsync(L("op.variant", "Change firmware variant"), async ct =>
+    {
+        var model = RequireModel();
+        if (!_s.VariantFlags.Supports(model))
+            throw new InvalidOperationException(L("variant.unsupported",
+                "This model has no variant table in the payload (res\\<product>\\variantflag.csv)."));
+
+        var option = SelectedVariantOption
+                     ?? throw new InvalidOperationException(
+                         L("variant.pickVariant", "Select the variant you want to write."));
+
+        var warning = _s.Localization.Format("variant.applyText",
+            "The 32-byte firmware variant identifier in the ztecfg partition of {0} will be replaced.\n\n"
+            + "· Bootloader unlock is NOT required and the device SN is NOT changed.\n"
+            + "· Branded themes only work on the official firmware for this model.\n"
+            + "· The operation can require a data wipe, and a wrong variant can cause a bootloop.\n"
+            + "· A full ztecfg backup is created in the backup folder first.\n\n"
+            + "Variant to write: {1} ({2})\n\nContinue?",
+            model.ShortName, option.DisplayName, option.Code);
+
+        if (!Confirm(L("variant.applyTitle", "Change firmware variant"), warning, destructive: true))
+            return;
+
+        var session = await OpenEdlSessionAsync(model, ct);
+        var known = _s.VariantFlags.Load(model).Select(e => e.Code).ToList();
+
+        VariantChangeResult result;
+        try
+        {
+            result = await _s.Operations.ChangeVariantFlagAsync(session, model, option.Entry, known,
+                CreateProgress(), ct);
+        }
+        catch (UnknownVariantException ex)
+        {
+            throw new InvalidOperationException(_s.Localization.Format("variant.unknownText",
+                "The variant currently stored on the phone is '{0}', and it is not listed in the variant table of this model.\n\n"
+                + "Nothing was written to the phone. The ztecfg backup is here: {1}", ex.Code, ex.BackupFile));
+        }
+
+        CurrentVariantText = result.TargetCode;
+        SetStatus(_s.Localization.Format("variant.doneStatus", "Variant written: {0}", result.TargetCode));
+        MessageBox.Show(_s.Localization.Format("variant.doneText",
+                "The variant '{0}' was written to ztecfg.\n\nPrevious value: {1}\nBackup: {2}\n\nThe phone will now reboot into the system. The branded theme may require a data wipe to appear.",
+                result.TargetCode, string.IsNullOrWhiteSpace(result.PreviousCode) ? "—" : result.PreviousCode,
+                result.BackupFile),
+            L("variant.doneTitle", "Variant written"), MessageBoxButton.OK, MessageBoxImage.Information);
+
         await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
     });
 
