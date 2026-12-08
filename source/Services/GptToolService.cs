@@ -67,6 +67,10 @@ public sealed partial class GptToolService
             _log.Info("gpttool", $"Switched active slot metadata to {targetSlot} in {Path.GetFileName(gptFile)}.");
             return new SlotSwitchOutcome(SlotSwitchResult.Changed, null);
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             return new SlotSwitchOutcome(SlotSwitchResult.Failed, ex.Message);

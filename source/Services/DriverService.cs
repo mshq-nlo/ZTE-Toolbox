@@ -6,6 +6,13 @@ using Microsoft.Win32;
 
 namespace ZteToolbox.Services;
 
+public enum SecureBootState
+{
+    Unknown,
+    Disabled,
+    Enabled
+}
+
 public sealed record DriverCertificateInfo(
     string Subject,
     string Issuer,
@@ -36,7 +43,7 @@ public sealed class DriverService
     public string Installer64 => Path.Combine(_paths.DriversDirectory, "QDLoader_HS-USB_Driver_64bit_Setup.exe");
     public string Installer32 => Path.Combine(_paths.DriversDirectory, "QDLoader_HS-USB_Driver_32bit_Setup.exe");
 
-    public bool IsSecureBootEnabled
+    public SecureBootState SecureBootState
     {
         get
         {
@@ -44,11 +51,21 @@ public sealed class DriverService
             {
                 using var key = Registry.LocalMachine.OpenSubKey(
                     @"SYSTEM\CurrentControlSet\Control\SecureBoot\State");
-                return Convert.ToInt32(key?.GetValue("UEFISecureBootEnabled") ?? 0) == 1;
+                var value = key?.GetValue("UEFISecureBootEnabled");
+                if (value is null) return SecureBootState.Unknown;
+                return Convert.ToInt32(value) == 1
+                    ? SecureBootState.Enabled
+                    : SecureBootState.Disabled;
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                _log.Warn("driver", "Secure Boot state could not be read: " + ex.Message);
+                return SecureBootState.Unknown;
+            }
         }
     }
+
+    public bool IsSecureBootEnabled => SecureBootState == SecureBootState.Enabled;
 
     public async Task<bool> IsTestSigningEnabledAsync(CancellationToken ct = default)
     {
@@ -112,8 +129,10 @@ public sealed class DriverService
             $"thumbprint: {certificate.Thumbprint}; SHA-256: {certificate.Sha256}; " +
             $"valid until: {certificate.NotAfter:u}");
 
-        if (IsSecureBootEnabled)
+        if (SecureBootState == SecureBootState.Enabled)
             _log.Warn("driver", "Secure Boot is enabled. A test-signed kernel driver may not load until Secure Boot is disabled.");
+        else if (SecureBootState == SecureBootState.Unknown)
+            _log.Warn("driver", "Secure Boot state is unknown. Do not assume the test driver will load.");
 
         if (!await IsTestSigningEnabledAsync(ct))
             _log.Warn("driver", "Windows test signing is disabled. The driver may show Code 52 until you enable it and reboot.");

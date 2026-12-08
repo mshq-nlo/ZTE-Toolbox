@@ -10,11 +10,16 @@ public sealed record FlashXmlFile(string Path, int Index, bool IsPatch);
 
 public sealed record FlashImageHash(int Lun, string Label, string FileName, long Length, string Sha256);
 
+public sealed record FlashFileHash(string RelativePath, long Length, string Sha256);
+
+public sealed record FlashPlanSnapshot(
+    IReadOnlyList<FlashFileHash> XmlFiles,
+    IReadOnlyList<FlashFileHash> Images);
+
 /// <summary>
-/// Strictly selected rawprogram/patch XML files for one Firehose session.
-/// Only the exact names rawprogramN.xml and patchN.xml are accepted; everything
-/// else (rawprogram_unsparse, rawprogram_WIPE_PARTITIONS, rawprogram_BLANK_GPT,
-/// ...) is reported and never sent to the phone.
+/// Strictly selected rawprogram XML files for one Firehose session. Only the exact
+/// names rawprogramN.xml are accepted. patchN.xml is rejected until a verified
+/// patch parser exists; everything else is reported and never sent to the phone.
 /// </summary>
 public sealed class FlashXmlPlan
 {
@@ -29,25 +34,22 @@ public sealed class FlashXmlPlan
         Ignored = ignored;
     }
 
-    /// <summary>Relative names in rawprogram0, patch0, rawprogram1, patch1 order.</summary>
     public string SendXmlArgument => string.Join(',', Files.Select(f => Path.GetFileName(f.Path)));
 
     public void ValidateForMemory(string memory)
     {
         var expected = EdlStorage.SectorSize(memory);
-        foreach (var file in Files.Where(f => !f.IsPatch))
+        foreach (var file in Files)
         {
             var document = Load(file.Path);
             foreach (var program in document.Descendants("program"))
             {
                 var name = (string?)program.Attribute("filename");
                 if (string.IsNullOrWhiteSpace(name)) continue;
-
                 var sectorAttribute = program.Attribute("SECTOR_SIZE_IN_BYTES");
                 if (sectorAttribute is null || !int.TryParse(sectorAttribute.Value, out var sectorSize))
                     throw new InvalidOperationException(
                         $"{Path.GetFileName(file.Path)}: a <program> element has no valid SECTOR_SIZE_IN_BYTES.");
-
                 if (sectorSize != expected)
                     throw new InvalidOperationException(
                         $"{Path.GetFileName(file.Path)}: SECTOR_SIZE_IN_BYTES is {sectorSize}, but {memory} requires {expected}.");
@@ -55,36 +57,202 @@ public sealed class FlashXmlPlan
         }
     }
 
-    /// <summary>
-    /// Hashes every image referenced by the selected rawprogram files. The report is
-    /// written by the caller before the EDL session is opened, so a package cannot be
-    /// flashed without a durable record of exactly which bytes were sent.
-    /// </summary>
     public async Task<IReadOnlyList<FlashImageHash>> ComputeImageHashesAsync(CancellationToken ct)
     {
         var hashes = new List<FlashImageHash>();
-        var cache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Files.Where(f => !f.IsPatch))
+        foreach (var program in EnumeratePrograms())
+        {
+            var full = ResolveImagePath(program.File, program.Name);
+            var sha = await HashAsync(full, ct);
+            var info = new FileInfo(full);
+            hashes.Add(new FlashImageHash(program.File.Index, program.Label, program.Name, info.Length, sha));
+        }
+        return hashes;
+    }
+
+    public async Task<FlashPlanSnapshot> ComputeSnapshotAsync(CancellationToken ct)
+    {
+        var xml = new List<FlashFileHash>();
+        foreach (var file in Files.OrderBy(f => Path.GetFileName(f.Path), StringComparer.OrdinalIgnoreCase))
+        {
+            var info = new FileInfo(file.Path);
+            xml.Add(new FlashFileHash(Relative(file.Path), info.Length, await HashAsync(file.Path, ct)));
+        }
+
+        var images = new Dictionary<string, FlashFileHash>(StringComparer.OrdinalIgnoreCase);
+        foreach (var program in EnumeratePrograms())
+        {
+            var full = ResolveImagePath(program.File, program.Name);
+            if (images.ContainsKey(full)) continue;
+            var info = new FileInfo(full);
+            images[full] = new FlashFileHash(Relative(full), info.Length, await HashAsync(full, ct));
+        }
+        return new FlashPlanSnapshot(xml, images.Values.ToList());
+    }
+
+    public async Task VerifySnapshotAsync(FlashPlanSnapshot snapshot, CancellationToken ct)
+    {
+        ValidateExactXmlSet();
+        foreach (var expected in snapshot.XmlFiles)
+        {
+            var path = ResolveRelative(expected.RelativePath);
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length != expected.Length
+                || !(await HashAsync(path, ct)).Equals(expected.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException(
+                    $"The firmware XML changed after preflight: {expected.RelativePath}. Refusing to write.");
+        }
+        foreach (var expected in snapshot.Images)
+        {
+            var path = ResolveRelative(expected.RelativePath);
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length != expected.Length
+                || !(await HashAsync(path, ct)).Equals(expected.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException(
+                    $"The firmware image changed after preflight: {expected.RelativePath}. Refusing to write.");
+        }
+    }
+
+    public void ValidateExactXmlSet()
+    {
+        var selected = Files.Select(f => Path.GetFileName(f.Path))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in Directory.GetFiles(Folder, "*.xml", SearchOption.TopDirectoryOnly))
+        {
+            var name = Path.GetFileName(path);
+            if (!FlashXmlPlanner.IsRawProgramName(name)) continue;
+            if (!selected.Contains(name))
+                throw new InvalidDataException(
+                    $"Unexpected firmware XML is present: {name}. The package changed after preflight.");
+        }
+    }
+
+    public void ValidateAgainstGpt(IReadOnlyList<PartitionTable> tables, string memory)
+    {
+        if (tables.Count == 0)
+            throw new InvalidOperationException("No live GPT is available; refusing to flash.");
+        var sectorSize = EdlStorage.SectorSize(memory);
+        var byLun = tables.ToDictionary(t => t.Lun);
+        foreach (var program in EnumeratePrograms())
+        {
+            if (!byLun.TryGetValue(program.File.Index, out var table))
+                throw new InvalidOperationException(
+                    $"{Path.GetFileName(program.File.Path)} targets LUN {program.File.Index}, " +
+                    "but that LUN has no readable GPT.");
+            if (program.SectorSize != table.Partitions.FirstOrDefault()?.SectorSize
+                && program.SectorSize != sectorSize)
+                throw new InvalidOperationException(
+                    $"{Path.GetFileName(program.File.Path)}: sector size does not match the live GPT.");
+
+            var label = program.Label;
+            if (label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase))
+            {
+                var count = memory == EdlStorage.Emmc ? 34ul : 6ul;
+                if (program.Start != 0 || program.Count != count)
+                    throw new InvalidOperationException(
+                        $"PrimaryGPT on LUN {table.Lun} must target start 0 with {count} sectors.");
+                continue;
+            }
+            if (label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!program.SymbolicStart)
+                    throw new InvalidOperationException(
+                        $"BackupGPT on LUN {table.Lun} must use NUM_DISK_SECTORS-N. address form.");
+                if (program.Count != table.BackupGptSectors)
+                    throw new InvalidOperationException(
+                        $"BackupGPT on LUN {table.Lun} has {program.Count} sectors, " +
+                        $"but the live backup GPT occupies {table.BackupGptSectors}.");
+                continue;
+            }
+
+            var partition = table.Partitions.FirstOrDefault(p =>
+                p.Name.Equals(label, StringComparison.OrdinalIgnoreCase));
+            if (partition is null)
+                throw new InvalidOperationException(
+                    $"Package partition '{label}' does not exist on LUN {table.Lun}. Refusing to flash.");
+            if (program.Start != partition.StartSector || program.Count != partition.SectorCount)
+                throw new InvalidOperationException(
+                    $"Package partition '{label}' targets LUN {table.Lun} sectors " +
+                    $"{program.Start}..{program.Start + program.Count - 1}, but the live GPT has " +
+                    $"{partition.StartSector}..{partition.EndSector}. Refusing to flash.");
+        }
+    }
+
+    private IEnumerable<ProgramTarget> EnumeratePrograms()
+    {
+        foreach (var file in Files)
         {
             var document = Load(file.Path);
             foreach (var program in document.Descendants("program"))
             {
                 var name = (string?)program.Attribute("filename");
-                if (string.IsNullOrWhiteSpace(name)) continue;
-                var full = Path.GetFullPath(Path.Combine(Folder, name));
-                if (!cache.TryGetValue(full, out var sha))
-                {
-                    await using var stream = new FileStream(full, FileMode.Open, FileAccess.Read,
-                        FileShare.Read, 1024 * 1024, useAsync: true);
-                    sha = Convert.ToHexString(await SHA256.HashDataAsync(stream, ct));
-                    cache[full] = sha;
-                }
-                var label = (string?)program.Attribute("label") ?? Path.GetFileName(name);
-                var info = new FileInfo(full);
-                hashes.Add(new FlashImageHash(file.Index, label, name, info.Length, sha));
+                var startText = (string?)program.Attribute("start_sector") ?? "";
+                var countText = (string?)program.Attribute("num_partition_sectors");
+                if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(startText)
+                    && string.IsNullOrWhiteSpace(countText)) continue;
+                if (string.IsNullOrWhiteSpace(name))
+                    throw new InvalidOperationException(
+                        $"{Path.GetFileName(file.Path)}: a <program> element has no filename.");
+                var label = (string?)program.Attribute("label");
+                if (string.IsNullOrWhiteSpace(label))
+                    throw new InvalidOperationException(
+                        $"{Path.GetFileName(file.Path)}: <program filename=\"{name}\"> has no label.");
+                var symbolic = TryReadSymbolicStart(startText, out var symbolicOffset);
+                if (!symbolic
+                    && (!ulong.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)))
+                    throw new InvalidOperationException(
+                        $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has an invalid start_sector.");
+                if (!ulong.TryParse(countText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var count))
+                    throw new InvalidOperationException(
+                        $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has an invalid num_partition_sectors.");
+                var start = symbolic ? symbolicOffset : ulong.Parse(startText, CultureInfo.InvariantCulture);
+                yield return new ProgramTarget(file, label, name, start, count, symbolic,
+                    FlashXmlPlanner.ExpectedSectorSize(program, file.Path));
             }
         }
-        return hashes;
+    }
+
+    private string ResolveImagePath(FlashXmlFile file, string name)
+    {
+        if (Path.IsPathRooted(name))
+            throw new InvalidDataException(
+                $"{Path.GetFileName(file.Path)} uses an absolute image path: {name}");
+        var full = Path.GetFullPath(Path.Combine(Folder, name));
+        var root = Path.TrimEndingDirectorySeparator(Folder) + Path.DirectorySeparatorChar;
+        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                $"{Path.GetFileName(file.Path)} refers to a file outside the firmware folder: {name}");
+        if (!File.Exists(full))
+            throw new FileNotFoundException(
+                $"{Path.GetFileName(file.Path)} requires {name}, but the file is missing.", full);
+        return full;
+    }
+
+    private string ResolveRelative(string relative)
+    {
+        var full = Path.GetFullPath(Path.Combine(Folder, relative));
+        var root = Path.TrimEndingDirectorySeparator(Folder) + Path.DirectorySeparatorChar;
+        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("A preflight path escapes the firmware folder: " + relative);
+        return full;
+    }
+
+    private string Relative(string full) =>
+        Path.GetRelativePath(Folder, full).Replace('\\', '/');
+
+    private static async Task<string> HashAsync(string path, CancellationToken ct)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.Read, 1024 * 1024, useAsync: true);
+        return Convert.ToHexString(await SHA256.HashDataAsync(stream, ct));
+    }
+
+    private static bool TryReadSymbolicStart(string text, out ulong offset)
+    {
+        offset = 0;
+        var match = Regex.Match(text, @"^\s*NUM_DISK_SECTORS\s*-\s*(\d+)\s*\.?\s*$",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+        return match.Success && ulong.TryParse(match.Groups[1].Value, out offset);
     }
 
     internal static XDocument Load(string path)
@@ -98,6 +266,15 @@ public sealed class FlashXmlPlan
             throw new InvalidOperationException($"Could not parse {Path.GetFileName(path)}: {ex.Message}", ex);
         }
     }
+
+    private sealed record ProgramTarget(
+        FlashXmlFile File,
+        string Label,
+        string Name,
+        ulong Start,
+        ulong Count,
+        bool SymbolicStart,
+        int SectorSize);
 }
 
 public static partial class FlashXmlPlanner
@@ -108,10 +285,8 @@ public static partial class FlashXmlPlanner
     [GeneratedRegex(@"^patch(\d+)\.xml$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PatchRegex();
 
-    /// <summary>
-    /// Selects the XML set. When <paramref name="requireAllLuns"/> is true a UFS package
-    /// must contain rawprogram0..5, and eMMC/SPI NOR must contain rawprogram0.
-    /// </summary>
+    public static bool IsRawProgramName(string name) => RawProgramRegex().IsMatch(name);
+
     public static FlashXmlPlan Build(string folder, string memory, bool requireAllLuns)
     {
         if (!Directory.Exists(folder)) throw new DirectoryNotFoundException(folder);
@@ -119,7 +294,6 @@ public static partial class FlashXmlPlanner
 
         var ignored = new List<string>();
         var rawPrograms = new SortedDictionary<int, string>();
-        var patches = new SortedDictionary<int, string>();
 
         foreach (var file in Directory.GetFiles(folder, "*.xml", SearchOption.TopDirectoryOnly)
                      .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
@@ -129,20 +303,14 @@ public static partial class FlashXmlPlanner
             if (raw.Success)
             {
                 var index = int.Parse(raw.Groups[1].Value);
-                if (rawPrograms.TryAdd(index, file)) continue;
-                ignored.Add(name);
+                if (!rawPrograms.TryAdd(index, file))
+                    throw new InvalidDataException("Duplicate XML selector: " + name);
                 continue;
             }
-
-            var patch = PatchRegex().Match(name);
-            if (patch.Success)
-            {
-                var index = int.Parse(patch.Groups[1].Value);
-                if (patches.TryAdd(index, file)) continue;
-                ignored.Add(name);
-                continue;
-            }
-
+            if (PatchRegex().IsMatch(name))
+                throw new InvalidOperationException(
+                    $"{name} is a Firehose patch XML. Patch XML is disabled until every operation, " +
+                    "LUN and sector range can be verified. Remove it or use a package without patch XML.");
             ignored.Add(name);
         }
 
@@ -165,17 +333,9 @@ public static partial class FlashXmlPlanner
             throw new InvalidOperationException("The backup does not contain rawprogram0.xml.");
         }
 
-        var files = new List<FlashXmlFile>();
-        foreach (var index in rawPrograms.Keys)
-        {
-            files.Add(new FlashXmlFile(rawPrograms[index], index, IsPatch: false));
-            if (patches.TryGetValue(index, out var patchFile))
-                files.Add(new FlashXmlFile(patchFile, index, IsPatch: true));
-        }
-
-        foreach (var patch in patches.Where(p => !rawPrograms.ContainsKey(p.Key)))
-            ignored.Add(Path.GetFileName(patch.Value));
-
+        var files = rawPrograms
+            .Select(pair => new FlashXmlFile(pair.Value, pair.Key, IsPatch: false))
+            .ToList();
         var plan = new FlashXmlPlan(Path.GetFullPath(folder), files, ignored
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
@@ -184,16 +344,13 @@ public static partial class FlashXmlPlanner
         ValidateFiles(plan);
         return plan;
     }
+
     private static string ResolveXmlFolder(string folder)
     {
         var full = Path.GetFullPath(folder);
         if (HasRawProgramZero(full)) return full;
-
-        var candidates = Directory.GetDirectories(full)
-            .Where(HasRawProgramZero)
-            .ToList();
+        var candidates = Directory.GetDirectories(full).Where(HasRawProgramZero).ToList();
         if (candidates.Count == 1) return candidates[0];
-
         throw new InvalidOperationException(candidates.Count == 0
             ? "rawprogram0.xml was not found in the selected folder or in exactly one subfolder."
             : "rawprogram0.xml was found in several subfolders. Select the correct firmware folder explicitly.");
@@ -214,8 +371,7 @@ public static partial class FlashXmlPlanner
                 throw new InvalidOperationException(
                     $"{Path.GetFileName(file.Path)} contains an <erase> element. Refusing to flash because it can wipe the GPT.");
 
-            if (file.IsPatch) continue;
-            var ranges = new Dictionary<int, List<(long Start, long End, string Label)>>();
+            var ranges = new Dictionary<int, List<(ulong Start, ulong End, string Label)>>();
             foreach (var program in document.Descendants("program"))
             {
                 var name = (string?)program.Attribute("filename");
@@ -225,24 +381,19 @@ public static partial class FlashXmlPlanner
                 var lunText = (string?)program.Attribute("physical_partition_number");
                 if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(startText)
                     && string.IsNullOrWhiteSpace(countText)) continue;
-
                 if (string.IsNullOrWhiteSpace(name))
                     throw new InvalidOperationException(
                         $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has no filename.");
+
                 var isBackupGpt = label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase);
-                var symbolicStart = isBackupGpt && startText is not null
+                var symbolicStart = startText is not null
                     && Regex.IsMatch(startText, @"^\s*NUM_DISK_SECTORS\s*-\s*\d+\s*\.?\s*$",
                         RegexOptions.CultureInvariant);
-                var hasStart = long.TryParse(startText, NumberStyles.Integer,
-                    CultureInfo.InvariantCulture, out var start);
-                if (!hasStart && !symbolicStart)
+                if (!symbolicStart
+                    && (!ulong.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)))
                     throw new InvalidOperationException(
                         $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has an invalid start_sector.");
-                if (hasStart && start < 0)
-                    throw new InvalidOperationException(
-                        $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has a negative start_sector.");
-                if (!long.TryParse(countText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var count)
-                    || count < 0)
+                if (!ulong.TryParse(countText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var count))
                     throw new InvalidOperationException(
                         $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has an invalid num_partition_sectors.");
                 var lun = file.Index;
@@ -257,7 +408,7 @@ public static partial class FlashXmlPlanner
                         $"but the file is rawprogram{file.Index}.xml.");
 
                 var full = Path.GetFullPath(Path.Combine(plan.Folder, name));
-                if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                if (Path.IsPathRooted(name) || !full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException(
                         $"{Path.GetFileName(file.Path)} refers to a file outside the firmware folder: {name}");
                 if (!File.Exists(full))
@@ -265,25 +416,40 @@ public static partial class FlashXmlPlanner
                         $"{Path.GetFileName(file.Path)} requires {name}, but the file is missing.", full);
 
                 var sectorSize = ExpectedSectorSize(program, file.Path);
-                var capacity = count * sectorSize;
-                var fileSize = new FileInfo(full).Length;
-                var isGptImage = label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase)
-                                 || label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase);
-                if (!isGptImage && !EdlService.IsSparse(full) && fileSize > capacity)
-                    throw new InvalidOperationException(
-                        $"{Path.GetFileName(file.Path)}: {name} is {fileSize} bytes, larger than " +
-                        $"the {capacity}-byte range for '{label}'.");
-                if (count > 0 && hasStart)
+                if (count > 0 && !symbolicStart)
                 {
-                    if (start > long.MaxValue - count)
+                    if (!ulong.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var start))
+                        throw new InvalidOperationException(
+                            $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has an invalid start_sector.");
+                    if (start > ulong.MaxValue - count)
                         throw new InvalidOperationException(
                             $"{Path.GetFileName(file.Path)}: '{label}' sector range overflows.");
                     if (!ranges.TryGetValue(lun, out var list))
                     {
-                        list = new List<(long, long, string)>();
+                        list = [];
                         ranges[lun] = list;
                     }
                     list.Add((start, start + count, label));
+                }
+
+                if (!isBackupGpt && !label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase))
+                {
+                    var capacity = checked((long)count * sectorSize);
+                    var fileSize = new FileInfo(full).Length;
+                    if (EdlService.IsSparse(full))
+                    {
+                        var expanded = SparseImage.GetExpandedSize(full);
+                        if (expanded > capacity)
+                            throw new InvalidOperationException(
+                                $"{Path.GetFileName(file.Path)}: {name} expands to {expanded} bytes, larger than " +
+                                $"the {capacity}-byte range for '{label}'.");
+                    }
+                    else if (fileSize > capacity)
+                    {
+                        throw new InvalidOperationException(
+                            $"{Path.GetFileName(file.Path)}: {name} is {fileSize} bytes, larger than " +
+                            $"the {capacity}-byte range for '{label}'.");
+                    }
                 }
             }
 
@@ -292,18 +458,16 @@ public static partial class FlashXmlPlanner
                 list.Sort((a, b) => a.Start.CompareTo(b.Start));
                 for (var i = 1; i < list.Count; i++)
                 {
-                    var previous = list[i - 1];
-                    var current = list[i];
-                    if (current.Start < previous.End)
+                    if (list[i].Start < list[i - 1].End)
                         throw new InvalidOperationException(
                             $"{Path.GetFileName(file.Path)}: overlapping ranges on LUN {lun}: " +
-                            $"'{previous.Label}' and '{current.Label}'.");
+                            $"'{list[i - 1].Label}' and '{list[i].Label}'.");
                 }
             }
         }
     }
 
-    private static int ExpectedSectorSize(XElement program, string xmlPath)
+    internal static int ExpectedSectorSize(XElement program, string xmlPath)
     {
         var attribute = program.Attribute("SECTOR_SIZE_IN_BYTES");
         if (attribute is null || !int.TryParse(attribute.Value, NumberStyles.Integer,

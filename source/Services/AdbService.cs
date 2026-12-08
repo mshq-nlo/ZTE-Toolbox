@@ -205,7 +205,11 @@ public sealed class AdbService
                 ct, TimeSpan.FromMinutes(60));
             if (!dd.Success)
                 throw new InvalidOperationException("dd write failed: " + dd.Combined);
-            await ShellAsync(serial, "sync", ct, TimeSpan.FromSeconds(15), mirror: false);
+            var sync = await ShellAsync(serial, "sync", ct, TimeSpan.FromSeconds(30), mirror: false);
+            if (!sync.Success)
+                throw new InvalidOperationException(
+                    "The image was written, but sync failed. Do not reboot or disconnect. " +
+                    "Restore the backup at " + backup + " before using the phone.\n" + sync.Combined);
         }
         finally
         {

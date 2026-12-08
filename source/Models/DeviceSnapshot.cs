@@ -67,6 +67,10 @@ public sealed class PortInfo
     public int Number => Name.StartsWith("COM", StringComparison.OrdinalIgnoreCase)
                          && int.TryParse(Name[3..], out var n) ? n : 999;
 
+    public string TargetKey => string.IsNullOrWhiteSpace(InstanceId)
+        ? Name
+        : InstanceId + "|" + Name;
+
     public override string ToString() => $"{Name} — {Description}";
 }
 
@@ -100,8 +104,10 @@ public sealed class DeviceSnapshot
     public string AmbiguousDevices { get; init; } = "";
     public bool HasMultipleDevices => DeviceCount > 1;
     public IReadOnlyList<PortInfo> Ports { get; init; } = Array.Empty<PortInfo>();
-    public PortInfo? EdlPort => Ports.FirstOrDefault(p => p.IsEdl);
-    public PortInfo? DiagPort => Ports.FirstOrDefault(p => p.IsDiag);
+    public IReadOnlyList<PortInfo> EdlPorts => Ports.Where(p => p.IsEdl).ToList();
+    public IReadOnlyList<PortInfo> DiagPorts => Ports.Where(p => p.IsDiag).ToList();
+    public PortInfo? EdlPort => EdlPorts.Count == 1 ? EdlPorts[0] : null;
+    public PortInfo? DiagPort => DiagPorts.Count == 1 ? DiagPorts[0] : null;
 
     public bool IsConnected => Mode != DeviceMode.None;
     public bool IsAdb => Mode is DeviceMode.Adb or DeviceMode.AdbRecovery or DeviceMode.AdbSideload;

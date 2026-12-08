@@ -25,7 +25,7 @@ public sealed class MainViewModel : ObservableObject
     private double _progressPercent;
     private CancellationTokenSource? _operationCts;
     private readonly CancellationTokenSource _recoveryCts = new();
-    private readonly HashSet<string> _confirmedEdlProducts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _confirmedEdlTargets = new(StringComparer.OrdinalIgnoreCase);
     private string _selectedLanguage = "zh-CN";
     private string _slot = "";
     private string _targetSlot = "a";
@@ -39,7 +39,7 @@ public sealed class MainViewModel : ObservableObject
     private string _lastAutoProduct = "";
     private string _driverServiceState = "unknown";
     private bool _testSigningEnabled;
-    private bool _secureBootEnabled;
+    private SecureBootState _secureBootState = SecureBootState.Unknown;
     private bool _showLogPanel = true;
     private string _selectedTheme = ThemeService.Auto;
     private VariantOption? _selectedVariantOption;
@@ -397,15 +397,18 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    public bool SecureBootEnabled
+    public SecureBootState SecureBootState
     {
-        get => _secureBootEnabled;
+        get => _secureBootState;
         private set
         {
-            if (!SetProperty(ref _secureBootEnabled, value)) return;
+            if (!SetProperty(ref _secureBootState, value)) return;
+            OnPropertyChanged(nameof(SecureBootEnabled));
             OnPropertyChanged(nameof(SecureBootStatusText));
         }
     }
+
+    public bool SecureBootEnabled => SecureBootState == SecureBootState.Enabled;
 
     public string DriverServiceState
     {
@@ -421,9 +424,12 @@ public sealed class MainViewModel : ObservableObject
         ? L("common.enabled", "Enabled")
         : L("common.disabled", "Disabled");
 
-    public string SecureBootStatusText => SecureBootEnabled
-        ? L("common.enabled", "Enabled")
-        : L("common.disabled", "Disabled");
+    public string SecureBootStatusText => SecureBootState switch
+    {
+        SecureBootState.Enabled => L("common.enabled", "Enabled"),
+        SecureBootState.Disabled => L("common.disabled", "Disabled"),
+        _ => L("common.unknown", "Unknown")
+    };
 
     public string DriverStatusText => DriverServiceState switch
     {
@@ -667,11 +673,17 @@ public sealed class MainViewModel : ObservableObject
             Device = snapshot;
 
             var selectedName = SelectedPort?.Name;
+            var selectedInstance = SelectedPort?.InstanceId;
             Ports.Clear();
             foreach (var port in snapshot.Ports.OrderBy(p => p.Number))
                 Ports.Add(port);
 
-            var selected = Ports.FirstOrDefault(p => p.Name.Equals(selectedName, StringComparison.OrdinalIgnoreCase));
+            var selected = !string.IsNullOrWhiteSpace(selectedInstance)
+                ? Ports.FirstOrDefault(p => p.InstanceId.Equals(selectedInstance,
+                    StringComparison.OrdinalIgnoreCase))
+                : null;
+            selected ??= Ports.FirstOrDefault(p => p.Name.Equals(selectedName,
+                StringComparison.OrdinalIgnoreCase));
             selected ??= snapshot.EdlPort ?? snapshot.DiagPort;
             if (selected is not null)
                 SelectedPort = selected;
@@ -752,7 +764,8 @@ public sealed class MainViewModel : ObservableObject
 
     public void SetStatus(string text) => StatusText = text;
 
-    private async Task ExecuteAsync(string title, Func<CancellationToken, Task> action)
+    private async Task ExecuteAsync(string title, Func<CancellationToken, Task> action,
+        bool allowRecovery = false)
     {
         if (IsBusy)
         {
@@ -769,6 +782,7 @@ public sealed class MainViewModel : ObservableObject
         _operationCts = new CancellationTokenSource();
         try
         {
+            _s.Operations.EnsureNoDestructiveRecovery(allowRecovery);
             await action(_operationCts.Token);
             if (!StatusText.Equals(L("status.cancelled", "Operation cancelled."), StringComparison.Ordinal))
                 SetStatus(L("status.done", "Done."));
@@ -804,21 +818,29 @@ public sealed class MainViewModel : ObservableObject
     private ToolboxModel RequireModel() => SelectedModel
         ?? throw new InvalidOperationException(L("error.selectModel", "Select the device model first."));
 
-    private int RequireEdlPort()
+    private PortInfo ResolveEdlPort(IReadOnlyList<PortInfo> ports)
     {
-        if (SelectedPort is { IsEdl: true, HasComPort: true } selected) return selected.Number;
+        var selected = SelectedPort is { IsEdl: true, HasComPort: true } current
+            ? ports.FirstOrDefault(p => p.IsEdl && p.HasComPort
+                && p.TargetKey.Equals(current.TargetKey, StringComparison.OrdinalIgnoreCase))
+            : null;
+        if (selected is not null)
+        {
+            SelectedPort = selected;
+            return selected;
+        }
 
-        var candidates = Ports.Where(p => p.IsEdl && p.HasComPort).ToList();
+        var candidates = ports.Where(p => p.IsEdl && p.HasComPort).ToList();
         if (candidates.Count == 1)
         {
             SelectedPort = candidates[0];
-            return candidates[0].Number;
+            return candidates[0];
         }
         if (candidates.Count > 1)
             throw new InvalidOperationException(L("error.multipleEdlPorts",
                 "More than one Qualcomm 9008 COM port was found. Select the correct port in the list before continuing."));
 
-        if (Ports.Any(p => p.IsEdl && !p.HasComPort))
+        if (ports.Any(p => p.IsEdl && !p.HasComPort))
             throw new InvalidOperationException(L("error.edlNoCom",
                 "The Qualcomm 9008 device is visible on USB, but Windows did not create a COM port. " +
                 "Install or reinstall the Qualcomm QDLoader 9008 driver, then reconnect the phone. " +
@@ -827,6 +849,8 @@ public sealed class MainViewModel : ObservableObject
         throw new InvalidOperationException(L("error.noEdlPort",
             "No Qualcomm 9008 (EDL) port found. Put the phone into EDL mode and install the QDLoader driver."));
     }
+
+    private int RequireEdlPort() => ResolveEdlPort(Ports).Number;
 
     private int RequireDiagPort()
     {
@@ -915,6 +939,51 @@ public sealed class MainViewModel : ObservableObject
                 "A patched boot image will not start on a locked bootloader. Refusing to flash it.");
     }
 
+    private async Task<DeviceSnapshot> RequireAdbAsync(ToolboxModel? model, CancellationToken ct,
+        bool requireRoot = false)
+    {
+        var snapshot = await _s.Detector.DetectAsync(ct);
+        Device = snapshot;
+        if (snapshot.HasMultipleDevices)
+            throw new InvalidOperationException(
+                "More than one Android device is connected. Disconnect all but the target phone " +
+                "and scan again. Refusing to guess which device to modify.\n\nDetected: "
+                + snapshot.AmbiguousDevices);
+        if (!snapshot.IsAdb)
+            throw new InvalidOperationException(L("root.needAdb",
+                "Connect the phone in Android with USB debugging enabled."));
+        if (model is not null)
+            await RequireAdbProductAsync(snapshot.Serial, model, ct);
+        if (requireRoot)
+            await _s.Adb.EnsureRootAsync(snapshot.Serial, ct);
+        return snapshot;
+    }
+
+    private async Task<QcnDeviceIdentity> GetQcnIdentityAsync(ToolboxModel model, CancellationToken ct)
+    {
+        var snapshot = await _s.Detector.DetectAsync(ct);
+        Device = snapshot;
+        var serial = snapshot.IsAdb ? snapshot.Serial.Trim() : "";
+        return new QcnDeviceIdentity(model.Product, serial);
+    }
+
+    private async Task RequireAdbProductAsync(string serial, ToolboxModel model,
+        CancellationToken ct)
+    {
+        var product = (await _s.Adb.GetPropAsync(serial, "ro.product.device", ct)).Trim();
+        if (string.IsNullOrWhiteSpace(product))
+            product = (await _s.Adb.GetPropAsync(serial, "ro.boot.product.hardware.sku", ct)).Trim();
+        if (string.IsNullOrWhiteSpace(product))
+            throw new InvalidOperationException(
+                "ADB did not report a product name. Refusing to guess which device to modify.");
+        var detected = _s.Models.Find(product);
+        if (detected is null
+            || !detected.Product.Equals(model.Product, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"ADB reports product '{product}', but '{model.Product}' is selected. " +
+                "Refusing to modify this device.");
+    }
+
     private async Task RequireFastbootProductAsync(string serial, ToolboxModel model,
         CancellationToken ct)
     {
@@ -935,17 +1004,12 @@ public sealed class MainViewModel : ObservableObject
                 "Refusing to run a bootloader lock/unlock command.");
     }
 
-    private async Task<int> EnterEdlAsync(ToolboxModel model, CancellationToken ct)
+    private async Task<PortInfo> EnterEdlAsync(ToolboxModel model, CancellationToken ct)
     {
         var snapshot = await _s.Detector.DetectAsync(ct);
         Device = snapshot;
-        if (snapshot.EdlPort is { HasComPort: true } existing)
-        {
-            SelectedPort = existing;
-            return existing.Number;
-        }
-        if (snapshot.EdlPort is { } usbOnly)
-            _s.Log.Warn("edl", "9008 is visible on USB but has no COM transport: " + usbOnly.Description);
+        if (snapshot.EdlPorts.Count > 0)
+            return ResolveEdlPort(snapshot.Ports);
 
         var autoAttempted = false;
         if (snapshot.IsAdb)
@@ -1001,8 +1065,7 @@ public sealed class MainViewModel : ObservableObject
         {
             try
             {
-                var port = await WaitForEdlPortAsync(TimeSpan.FromSeconds(120), ct);
-                return port;
+                return await WaitForEdlPortAsync(TimeSpan.FromSeconds(120), ct);
             }
             catch (TimeoutException)
             {
@@ -1018,21 +1081,21 @@ public sealed class MainViewModel : ObservableObject
         return await WaitForEdlPortAsync(TimeSpan.FromMinutes(3), ct);
     }
 
-    private async Task<int> WaitForEdlPortAsync(TimeSpan timeout, CancellationToken ct)
+    private async Task<PortInfo> WaitForEdlPortAsync(TimeSpan timeout, CancellationToken ct)
     {
         var started = DateTime.UtcNow;
         while (DateTime.UtcNow - started < timeout)
         {
             ct.ThrowIfCancellationRequested();
             var detected = _s.Detector.GetPorts();
-            var port = detected.FirstOrDefault(p => p.IsEdl && p.HasComPort);
-            if (port is not null)
+            var comPorts = detected.Where(p => p.IsEdl && p.HasComPort).ToList();
+            if (comPorts.Count > 0)
             {
-                SelectedPort = port;
+                var port = ResolveEdlPort(detected);
                 Ports.Clear();
                 foreach (var item in detected) Ports.Add(item);
                 SetStatus(L("status.edlFound", "Qualcomm 9008 port found: ") + port.Name);
-                return port.Number;
+                return port;
             }
             SetStatus(detected.Any(p => p.IsEdl && !p.HasComPort)
                 ? L("status.edlNoCom",
@@ -1040,14 +1103,19 @@ public sealed class MainViewModel : ObservableObject
                 : L("status.waitingEdl", "Waiting for Qualcomm HS-USB QDLoader 9008 (COM port)..."));
             await Task.Delay(1200, ct);
         }
-        throw new TimeoutException(L("error.edlTimeout",
-            "Timed out waiting for the 9008 COM port. Check the USB cable and install/reinstall the Qualcomm QDLoader 9008 driver."));
+        var usbOnly = _s.Detector.GetPorts().Any(p => p.IsEdl && !p.HasComPort);
+        throw new TimeoutException(usbOnly
+            ? "Qualcomm 9008 is visible on USB but Windows did not create a COM port. " +
+              "Install or reinstall the QDLoader 9008 driver and reconnect the phone."
+            : L("error.edlTimeout",
+                "Timed out waiting for the 9008 COM port. Check the USB cable and install/reinstall the Qualcomm QDLoader 9008 driver."));
     }
 
     private async Task<EdlSession> OpenEdlSessionAsync(ToolboxModel model, CancellationToken ct)
     {
-        var port = await EnterEdlAsync(model, ct);
-        if (!_confirmedEdlProducts.Contains(model.Product))
+        var target = await EnterEdlAsync(model, ct);
+        var targetKey = model.Product + "|" + target.TargetKey;
+        if (!_confirmedEdlTargets.Contains(targetKey))
         {
             var owner = Application.Current?.MainWindow;
             var confirmed = LockConfirmDialog.Show(owner,
@@ -1055,10 +1123,10 @@ public sealed class MainViewModel : ObservableObject
                 _s.Localization.Format("edl.confirmTargetText",
                     "EDL (9008) cannot report the phone product code. The programmer and partition " +
                     "layout are selected from the model you chose in the app.\n\n" +
-                    "Selected model: {0} ({1})\n\n" +
+                    "Selected model: {0} ({1})\nPort: {2}\nPnP: {3}\n\n" +
                     "Physically check the phone and its box before continuing. A wrong model can " +
                     "hard-brick the device. Nothing has been written to the phone yet.",
-                    model.ShortName, model.Product),
+                    model.ShortName, model.Product, target.Name, target.InstanceId),
                 L("edl.confirmTargetCheck",
                     "I physically verified that the connected phone is this exact model."),
                 L("edl.confirmTargetInput", "Type the product code to confirm:"),
@@ -1066,10 +1134,19 @@ public sealed class MainViewModel : ObservableObject
                 L("common.cancel", "Cancel"),
                 model.Product);
             if (!confirmed) throw new OperationCanceledException();
-            _confirmedEdlProducts.Add(model.Product);
+            _confirmedEdlTargets.Add(targetKey);
         }
+
+        // Recheck the exact PnP instance and COM number immediately before opening
+        // Firehose. A reconnect that changed the port must not inherit confirmation.
+        var live = _s.Detector.GetPorts().FirstOrDefault(p => p.IsEdl && p.HasComPort
+            && p.TargetKey.Equals(target.TargetKey, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException(
+                "The confirmed EDL device disconnected or its COM port changed. " +
+                "Reconnect the phone and confirm the target again.");
+        SelectedPort = live;
         SetStatus(L("status.sendingProgrammer", "Sending the EDL programmer..."));
-        var session = await _s.Operations.OpenSessionAsync(model, port, SelectedMemory, ct);
+        var session = await _s.Operations.OpenSessionAsync(model, live.Number, SelectedMemory, ct);
         SetStatus(L("status.edlReady", "EDL is ready. Storage: ") + session.Memory.ToUpperInvariant());
         return session;
     }
@@ -1234,11 +1311,29 @@ public sealed class MainViewModel : ObservableObject
                 return;
             }
 
+            var verifiedBoot = (await _s.Adb.GetPropAsync(snapshot.Serial,
+                "ro.boot.verifiedbootstate", ct)).Trim();
+            var locked = (await _s.Adb.GetPropAsync(snapshot.Serial,
+                "ro.boot.flash.locked", ct)).Trim();
+            if (verifiedBoot.Equals("green", StringComparison.OrdinalIgnoreCase)
+                && locked == "1")
+                throw new InvalidOperationException(
+                    "The bootloader is already locked and verified boot is green. Nothing to do.");
+            if (!verifiedBoot.Equals("green", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    "ADB reports verified boot state '" + (verifiedBoot.Length == 0 ? "unknown" : verifiedBoot) +
+                    "', not green. The app cannot prove that boot/init_boot and the system are stock. " +
+                    "Flash the full stock firmware, remove root, then lock from fastboot.");
             if (!ConfirmBootloaderLock(model)) return;
         }
         else if (!ConfirmFastbootLock(model))
         {
             return;
+        }
+        else
+        {
+            _s.Log.Warn("unlock", "Bootloader lock proceeds on an unverified fastboot claim: " +
+                                   "the user confirmed stock boot/init_boot manually.");
         }
 
         // Locking never uses the EDL unlock exploit path. A fastboot lock leaves every
@@ -1247,6 +1342,12 @@ public sealed class MainViewModel : ObservableObject
         await RequireFastbootProductAsync(lockSerial, model, ct);
         SetStatus(L("status.fastbootLock", "Running fastboot flashing lock..."));
         await _s.Fastboot.LockAsync(lockSerial, ct);
+        var unlockState = (await _s.Fastboot.GetVarAsync(lockSerial, "unlocked", ct)).Trim();
+        if (!unlockState.Equals("no", StringComparison.OrdinalIgnoreCase)
+            && !unlockState.Equals("false", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "fastboot still reports unlocked='" + (unlockState.Length == 0 ? "unknown" : unlockState) +
+                "' after the lock command. Do not assume the bootloader is locked.");
         MessageBox.Show(L("unlock.lockDeviceConfirm",
                 "Confirm the bootloader lock on the phone screen if prompted. The phone may reboot."),
             L("op.lock", "Lock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1358,9 +1459,20 @@ public sealed class MainViewModel : ObservableObject
 
     public async Task CheckPendingRestoreAsync()
     {
-        var marker = _s.Operations.GetPendingRestore();
-        if (marker is null) return;
+        var state = _s.Operations.GetPendingRestoreState();
+        if (state.Status == PendingRestoreStatus.Missing) return;
+        if (state.Status == PendingRestoreStatus.Corrupt)
+        {
+            _s.Log.Error("unlock", "Corrupt pending restore marker: " + state.Error);
+            MessageBox.Show(
+                state.Error + "\n\nThe marker was kept at:\n" +
+                Path.Combine(_s.Paths.BackupRoot, "pending-restore.json"),
+                L("unlock.pendingTitle", "Previous unlock not completed"),
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
 
+        var marker = state.Marker!;
         _s.Log.Warn("unlock", "Pending restore marker found: " + marker.BackupFolder);
         if (!Directory.Exists(marker.BackupFolder))
         {
@@ -1416,7 +1528,7 @@ public sealed class MainViewModel : ObservableObject
             MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
                 L("unlock.pendingTitle", "Previous unlock not completed"),
                 MessageBoxButton.OK, MessageBoxImage.Information);
-        });
+        }, allowRecovery: true);
     }
 
     public Task RestoreUnlockFolderAsync()
@@ -1439,7 +1551,7 @@ public sealed class MainViewModel : ObservableObject
             await _s.Operations.RestoreUnlockBackupAsync(session, folder, manifest, model, ct);
             MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
                 L("unlock.restoreTitle", "Restore original partitions"), MessageBoxButton.OK, MessageBoxImage.Information);
-        });
+        }, allowRecovery: true);
     }
 
     public Task FlashFullPackageAsync() => ExecuteAsync(L("op.fullFlash", "EDL full flash"), async ct =>
@@ -1469,6 +1581,11 @@ public sealed class MainViewModel : ObservableObject
         var plan = ToolboxOperations.BuildFlashPlan(folder, expectedMemory, requireAllLuns: true);
         plan.ValidateForMemory(expectedMemory);
 
+        var requiredBackup = _s.Operations.FindLatestCompleteBackup(model.Product, expectedMemory)
+            ?? throw new InvalidOperationException(
+                "A complete full EDL backup of this model is required before a full flash. " +
+                "Run 'Full EDL backup' first and wait until it completes.");
+
         string? archiveSha = null;
         if (File.Exists(FlashSource))
         {
@@ -1478,8 +1595,8 @@ public sealed class MainViewModel : ObservableObject
                 await System.Security.Cryptography.SHA256.HashDataAsync(archive, ct));
         }
 
-        SetStatus(L("flash.preflight", "Hashing firmware images before flashing..."));
-        var images = await plan.ComputeImageHashesAsync(ct);
+        SetStatus(L("flash.preflight", "Hashing firmware XML and images before flashing..."));
+        var snapshot = await plan.ComputeSnapshotAsync(ct);
         var preflightFolder = Path.Combine(_s.Paths.BackupRoot, "flash-preflight");
         Directory.CreateDirectory(preflightFolder);
         var reportFile = Path.Combine(preflightFolder,
@@ -1493,16 +1610,20 @@ public sealed class MainViewModel : ObservableObject
             AbLayout = model.IsAB,
             Package = FlashSource,
             ArchiveSha256 = archiveSha,
-            Images = images
+            BackupFolder = requiredBackup.BackupFolder,
+            XmlFiles = snapshot.XmlFiles,
+            Images = snapshot.Images
         };
         await File.WriteAllTextAsync(reportFile,
             System.Text.Json.JsonSerializer.Serialize(report,
                 new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), ct);
         _s.Log.Info("flash",
-            $"Preflight: {images.Count} image(s) hashed for {model.Product}; report {reportFile}");
+            $"Preflight: {snapshot.XmlFiles.Count} XML file(s) and {snapshot.Images.Count} image(s) " +
+            $"hashed for {model.Product}; backup {requiredBackup.BackupFolder}; report {reportFile}");
 
         var session = await OpenEdlSessionAsync(model, ct);
-        await _s.Operations.FlashXmlFolderAsync(session, plan, model.IsAB, ct, CreateProgress());
+        await _s.Operations.FlashXmlFolderAsync(session, plan, snapshot, requiredBackup, model.IsAB,
+            ct, CreateProgress());
         await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
         MessageBox.Show(L("flash.done", "Full flash completed. The phone is rebooting."),
             L("op.fullFlash", "EDL full flash"), MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1741,15 +1862,14 @@ public sealed class MainViewModel : ObservableObject
         return ExecuteAsync(L("root.readBoot", "Read boot image"), async ct =>
         {
             var model = RequireModel();
-            if (!Device.IsAdb)
-                throw new InvalidOperationException(L("root.needAdb", "Connect the phone in Android with USB debugging enabled."));
-            var slot = await _s.Adb.GetSlotAsync(Device.Serial, ct) ?? Slot;
+            var adb = await RequireAdbAsync(model, ct);
+            var slot = await _s.Adb.GetSlotAsync(adb.Serial, ct) ?? Slot;
             if (model.IsAB && slot is not ("a" or "b"))
                 throw new InvalidOperationException(L("unlock.slotUnknown",
                     "Could not determine the active slot. Refusing to read the boot partition."));
             var partition = model.BootPartition + (model.IsAB ? "_" + slot : "");
             SetStatus(L("root.readingBoot", "Reading ") + partition + " via ADB (root required)...");
-            await _s.Adb.ReadPartitionToFileAsync(Device.Serial, partition, output, ct);
+            await _s.Adb.ReadPartitionToFileAsync(adb.Serial, partition, output, ct);
             BootImagePath = output;
             _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(output);
             _s.Settings.Save();
@@ -1897,18 +2017,17 @@ public sealed class MainViewModel : ObservableObject
                 }
                 case "adb":
                 {
-                    if (!Device.IsAdb)
-                        throw new InvalidOperationException(L("root.needAdb", "Connect the phone in Android with USB debugging enabled."));
-                    var locked = (await _s.Adb.GetPropAsync(Device.Serial, "ro.boot.flash.locked", ct)).Trim();
+                    var adb = await RequireAdbAsync(model, ct, requireRoot: true);
+                    var locked = (await _s.Adb.GetPropAsync(adb.Serial, "ro.boot.flash.locked", ct)).Trim();
                     if (locked == "1")
                         throw new InvalidOperationException(
                             "ADB reports that the bootloader is locked. Unlocking erases all data. " +
                             "A patched boot image will not start on a locked bootloader. Refusing to flash it.");
-                    if (locked != "0" && Device.BootloaderUnlocked != true)
+                    if (locked != "0" && adb.BootloaderUnlocked != true)
                         throw new InvalidOperationException(
                             "The bootloader lock state could not be verified over ADB. Refusing to flash a patched boot image. " +
                             "Use fastboot or EDL after confirming the bootloader is unlocked.");
-                    await _s.Adb.WritePartitionFromFileAsync(Device.Serial, partition, PatchedBootPath, ct);
+                    await _s.Adb.WritePartitionFromFileAsync(adb.Serial, partition, PatchedBootPath, ct);
                     break;
                 }
                 default:
@@ -1965,12 +2084,11 @@ public sealed class MainViewModel : ObservableObject
 
     public Task InstallMagiskApkAsync() => ExecuteAsync(L("op.installMagisk", "Install Magisk APK"), async ct =>
     {
-        if (!Device.IsAdb)
-            throw new InvalidOperationException(L("root.needAdb", "Connect the phone in Android with USB debugging enabled."));
+        var adb = await RequireAdbAsync(null, ct);
         if (!File.Exists(MagiskApkPath))
             throw new FileNotFoundException("Magisk APK not found", MagiskApkPath);
         var result = await _s.Process.RunAsync(_s.Paths.Tool("adb.exe"),
-            ["-s", Device.Serial, "install", "-r", MagiskApkPath], source: "adb-install",
+            ["-s", adb.Serial, "install", "-r", MagiskApkPath], source: "adb-install",
             timeout: TimeSpan.FromMinutes(5), cancellationToken: ct);
         if (!result.Success)
             throw new InvalidOperationException("ADB install failed.\n" + result.Combined);
@@ -2016,6 +2134,9 @@ public sealed class MainViewModel : ObservableObject
         if (snapshot.IsFastboot)
         {
             var model = RequireModel();
+            if (!model.IsAB)
+                throw new InvalidOperationException(L("slot.notAb",
+                    "This model is not A/B. The active slot cannot be changed."));
             await RequireFastbootProductAsync(snapshot.Serial, model, ct);
             await _s.Fastboot.SetActiveAsync(snapshot.Serial, target, ct);
             var current = await _s.Fastboot.GetVarAsync(snapshot.Serial, "current-slot", ct);
@@ -2025,9 +2146,13 @@ public sealed class MainViewModel : ObservableObject
         }
         else if (snapshot.IsAdb)
         {
-            if (!await _s.Adb.IsRootAsync(snapshot.Serial, ct))
-                throw new InvalidOperationException(L("slot.needRoot",
-                    "Root access is required to change the slot from Android. Use fastboot or EDL instead."));
+            var model = RequireModel();
+            if (!model.IsAB)
+                throw new InvalidOperationException(L("slot.notAb",
+                    "This model is not A/B. The active slot cannot be changed."));
+            await _s.Adb.EnsureRootAsync(snapshot.Serial, ct);
+            await RequireAdbProductAsync(snapshot.Serial, model, ct);
+
             var bootctl = _s.Paths.Tool("bootctl");
             var remote = "/data/local/tmp/bootctl";
             await _s.Adb.PushAsync(snapshot.Serial, bootctl, remote, ct);
@@ -2036,8 +2161,29 @@ public sealed class MainViewModel : ObservableObject
                 $"su -c \"chmod 755 {remote} && {remote} set-active-boot-slot {value}\"", ct,
                 TimeSpan.FromSeconds(30));
             if (!result.Success)
-                throw new InvalidOperationException("bootctl failed.\n" + result.Combined);
+                throw new InvalidOperationException("bootctl failed; the active slot was not changed.\n"
+                    + result.Combined);
+
             await _s.Adb.RebootAsync(snapshot.Serial, "", ct);
+            try
+            {
+                var rebooted = await _s.Detector.WaitForModeAsync(
+                    new HashSet<DeviceMode> { DeviceMode.Adb, DeviceMode.AdbRecovery },
+                    TimeSpan.FromSeconds(90), ct);
+                Device = rebooted;
+                var actual = await _s.Adb.GetSlotAsync(rebooted.Serial, ct);
+                if (!string.Equals(actual, target, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(
+                        $"The phone rebooted with slot '{actual ?? "unknown"}', expected '{target}'.");
+                SetStatus(_s.Localization.Format(
+                    "slot.doneVerified", "Active slot set to {0} and verified after reboot.", target));
+            }
+            catch (TimeoutException)
+            {
+                throw new TimeoutException(
+                    "The slot command was sent, but the phone did not return to ADB in time. " +
+                    "The slot could not be verified. Do not assume the switch succeeded.");
+            }
         }
         else if (snapshot.Mode == DeviceMode.Edl)
         {
@@ -2060,13 +2206,9 @@ public sealed class MainViewModel : ObservableObject
 
     public Task EnableDiagAsync() => ExecuteAsync(L("op.enableDiag", "Enable diagnostic mode"), async ct =>
     {
-        if (!Device.IsAdb)
-            throw new InvalidOperationException(L("qcn.needAdb", "Connect the phone in Android with USB debugging enabled first."));
-        if (!await _s.Adb.IsRootAsync(Device.Serial, ct))
-            throw new InvalidOperationException(L("qcn.needRoot",
-                "Root access is required to switch the USB mode to diagnostic. Grant root to ADB shell."));
+        var adb = await RequireAdbAsync(null, ct, requireRoot: true);
         SetStatus(L("qcn.enabling", "Switching USB to diagnostic mode..."));
-        await _s.Adb.ShellAsync(Device.Serial, "su -c 'setprop sys.usb.config diag,adb'", ct,
+        await _s.Adb.ShellAsync(adb.Serial, "su -c 'setprop sys.usb.config diag,adb'", ct,
             TimeSpan.FromSeconds(30));
         for (var i = 0; i < 20; i++)
         {
@@ -2097,8 +2239,10 @@ public sealed class MainViewModel : ObservableObject
         var file = dialog.FileName;
         return ExecuteAsync(L("op.qcnBackup", "QCN backup"), async ct =>
         {
+            var model = RequireModel();
+            var identity = await GetQcnIdentityAsync(model, ct);
             var port = RequireDiagPort();
-            await _s.Qcn.BackupAsync(port, file, ct);
+            await _s.Qcn.BackupAsync(port, file, identity, ct);
             _s.Settings.Current.LastQcnFolder = Path.GetDirectoryName(file);
             _s.Settings.Save();
         });
@@ -2122,6 +2266,8 @@ public sealed class MainViewModel : ObservableObject
             return Task.CompletedTask;
         return ExecuteAsync(L("op.qcnRestore", "QCN restore"), async ct =>
         {
+            var model = RequireModel();
+            var identity = await GetQcnIdentityAsync(model, ct);
             var port = RequireDiagPort();
             var rollbackFolder = Directory.Exists(_s.Settings.Current.BackupFolder)
                 ? _s.Settings.Current.BackupFolder
@@ -2130,9 +2276,34 @@ public sealed class MainViewModel : ObservableObject
             var rollback = Path.Combine(rollbackFolder,
                 $"qcn_rollback_{DateTime.Now:yyyyMMdd_HHmmss}.qcn");
             SetStatus(L("qcn.backupBeforeRestore", "Saving the current QCN before restore..."));
-            await _s.Qcn.BackupAsync(port, rollback, ct);
+            await _s.Qcn.BackupAsync(port, rollback, identity, ct);
             _s.Log.Info("qcn", "Pre-restore QCN backup: " + rollback);
-            await _s.Qcn.RestoreAsync(port, file, ct);
+
+            QcnRestoreResult result;
+            try
+            {
+                result = await _s.Qcn.RestoreAsync(port, file,
+                    new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback), ct);
+            }
+            catch (InvalidOperationException ex)
+                when (ex.Message.Contains("not proven", StringComparison.OrdinalIgnoreCase))
+            {
+                var allow = Confirm(L("qcn.unverifiedTitle", "Unverified QCN import"),
+                    L("qcn.unverifiedText",
+                        "This QCN file has no matching identity record for the connected phone. " +
+                        "Writing QCN data from another device can break modem calibration.\n\n" +
+                        "Import it anyway as unverified?"),
+                    destructive: true);
+                if (!allow)
+                    throw new OperationCanceledException();
+                result = await _s.Qcn.RestoreAsync(port, file,
+                    new QcnRestoreOptions(identity, AllowUnverifiedImport: true, rollback), ct);
+            }
+
+            SetStatus(result.IdentityVerified
+                ? L("qcn.restoreVerified", "QCN restored; the backup identity matched this phone.")
+                : L("qcn.restoreUnverified",
+                    "QCN restored as an unverified import. The NV content was not read back."));
         });
     }
 
@@ -2361,9 +2532,13 @@ public sealed class MainViewModel : ObservableObject
         enabled ? L("op.enableTestSigning", "Enable test signing") : L("op.disableTestSigning", "Disable test signing"),
         async ct =>
         {
-            if (enabled && SecureBootEnabled)
+            if (enabled && SecureBootState == SecureBootState.Enabled)
                 MessageBox.Show(L("driver.secureBootWarning",
                         "Secure Boot is enabled. Test signing may not activate until Secure Boot is disabled in the UEFI/BIOS setup."),
+                    L("op.enableTestSigning", "Enable test signing"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            else if (enabled && SecureBootState == SecureBootState.Unknown)
+                MessageBox.Show(L("driver.secureBootUnknown",
+                        "The app could not determine whether Secure Boot is enabled. Test signing may not activate until Secure Boot is disabled in the UEFI/BIOS setup."),
                     L("op.enableTestSigning", "Enable test signing"), MessageBoxButton.OK, MessageBoxImage.Warning);
             if (!Confirm(enabled ? L("driver.testSigningConfirm", "Enable Windows test signing and reboot later?")
                     : L("driver.testSigningDisableConfirm", "Disable Windows test signing and reboot later?"),
@@ -2380,7 +2555,7 @@ public sealed class MainViewModel : ObservableObject
         try
         {
             TestSigningEnabled = await _s.Drivers.IsTestSigningEnabledAsync();
-            SecureBootEnabled = _s.Drivers.IsSecureBootEnabled;
+            SecureBootState = _s.Drivers.SecureBootState;
             DriverServiceState = await _s.Drivers.GetDriverServiceStateAsync();
         }
         catch (Exception ex)

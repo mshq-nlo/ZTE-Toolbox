@@ -17,6 +17,7 @@ public sealed class TestEnvironment : IDisposable
     public GptToolService Gpt { get; }
     public MagiskPatcher Magisk { get; }
     public VariantFlagService VariantFlags { get; }
+    public QcnService Qcn { get; }
     public ToolboxOperations Operations { get; }
 
     public TestEnvironment(byte[]? gpt = null)
@@ -40,6 +41,7 @@ public sealed class TestEnvironment : IDisposable
         Gpt = new GptToolService(Process, Paths, Log);
         Magisk = new MagiskPatcher(Process, Paths, Log);
         VariantFlags = new VariantFlagService(Paths, Log);
+        Qcn = new QcnService(Process, Paths, Log);
         Operations = new ToolboxOperations(Paths, Log, Adb, Fastboot, Edl, Gpt, Magisk, Process);
     }
 

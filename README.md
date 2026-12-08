@@ -7,13 +7,13 @@
 **A native C#/WPF reimplementation of the Chinese «中兴家族工具箱» — no BAT wrappers, no console windows, no bundled shell scripts.**
 
 [![Version](https://img.shields.io/badge/version-2.0.0-5E5CE6?style=flat-square)](../../releases/latest)
-[![Based on](https://img.shields.io/badge/based_on-ZTE_Family_Toolbox_1.3.1-30B0C7?style=flat-square)](#-what-changed-in-200)
-[![Platform](https://img.shields.io/badge/platform-Windows_10%2F11_x64-0078D4?style=flat-square)](#-requirements)
+[![Based on](https://img.shields.io/badge/based_on-ZTE_Family_Toolbox_1.3.1-30B0C7?style=flat-square)](#what-changed-in-200)
+[![Platform](https://img.shields.io/badge/platform-Windows_10%2F11_x64-0078D4?style=flat-square)](#edl-9008-requirements)
 [![.NET](https://img.shields.io/badge/.NET-10-512BD4?style=flat-square)](https://dotnet.microsoft.com/)
 [![License](https://img.shields.io/badge/license-MIT-2EA44F?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-6%2F6_passing-2EA44F?style=flat-square)](#-tests)
+[![Tests](https://img.shields.io/badge/tests-19%2F19_passing-2EA44F?style=flat-square)](#tests)
 
-[Download](#-download) · [Screenshots](#-screenshots) · [Supported models](#-supported-models) · [Build](#-build-from-source) · [Changelog](CHANGELOG.md)
+[Download](#download) · [Screenshots](#screenshots) · [Supported models](#supported-models) · [Build](#build-from-source) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -32,13 +32,13 @@ This project keeps the proven **payload** (the same tools and per-model data) an
 
 ---
 
-## 📥 Download
+## Download
 
 Grab the latest archive from the [**Releases**](../../releases/latest) page:
 
 | File | Contents |
 |---|---|
-| `ZTE-Toolbox-2.0.0.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + docs |
+| `ZTE-Toolbox-2.0.0-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + docs |
 
 Unpack the whole folder, keep `payload` next to the executable, and run `ZteToolbox.exe` **as administrator**.
 The binary payload is not stored in git — it is attached to the release only.
@@ -47,7 +47,7 @@ The binary payload is not stored in git — it is attached to the release only.
 
 ---
 
-## 📸 Screenshots
+## Screenshots
 
 <table>
 <tr>
@@ -80,7 +80,7 @@ The binary payload is not stored in git — it is attached to the release only.
 
 ---
 
-## ✨ What changed in 2.0.0
+## What changed in 2.0.0
 
 The app now tracks **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4). The upstream update added one menu item and refreshed the model database; everything else was re-verified against the new payload.
 
@@ -91,7 +91,7 @@ The app now tracks **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4). The up
 | **Unlock mappings** | AVB exploit paths for `NX733J` and `NX799J` (`anonymous1` / `8e`), matching the 1.3.1 batch file |
 | **Payload** | 39 per-model folders, 11 `variantflag.csv` tables (converted GB18030 → UTF-8), refreshed `dev.csv` |
 | **Localization** | Full translations of the new page in English, Russian and 简体中文 (538 keys per language) |
-| **Tests** | 6 offline tests, including variant-table parsing and the `ztecfg` patch round-trip |
+| **Tests** | 19 offline tests, including strict XML/GPT planning, slot rollback, pending-recovery states, sparse parsing, QCN identity matching and the `ztecfg` patch round-trip |
 | **Accessibility** | Sidebar entries now expose proper UI Automation names instead of a type name |
 | **Docs** | This README, [CHANGELOG](CHANGELOG.md), [LICENSE](LICENSE), issue templates and screenshots |
 
@@ -108,7 +108,7 @@ The app now tracks **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4). The up
 
 ---
 
-## 📱 Supported models
+## Supported models
 
 39 models are recognised from the bundled database. The unlock scheme decides which native flow runs:
 
@@ -182,7 +182,7 @@ A wrong variant does not unlock anything, but it can leave the phone on a themed
 
 ---
 
-## 🚀 Quick start
+## Quick start
 
 1. **Download** the archive from [Releases](../../releases/latest) and extract it completely.
 2. Keep `payload/` next to `ZteToolbox.exe` — the app refuses to start without it.
@@ -195,7 +195,7 @@ A wrong variant does not unlock anything, but it can leave the phone on a themed
 
 ---
 
-## 🧩 Pages
+## Pages
 
 | Page | Operations |
 |---|---|
@@ -216,7 +216,7 @@ A wrong variant does not unlock anything, but it can leave the phone on a themed
 
 ---
 
-## 🔍 Device detection
+## Device detection
 
 The selector only offers models from `payload\db\dev.csv`; Chinese and Russian system properties are never used as a model name. Aliases (`PQ83A01` → `NX769J`, `NX712J` → `NX711J`, `NX736J` → `NX733J`, …) resolve to the canonical product.
 
@@ -227,7 +227,7 @@ The selector only offers models from `payload\db\dev.csv`; Chinese and Russian s
 
 ---
 
-## ⚡ EDL (9008) requirements
+## EDL (9008) requirements
 
 1. Install the QDLoader driver from **Drivers** (test-signed; may require test signing and Secure Boot off).
 2. Put the phone into EDL/9008 mode.
@@ -239,7 +239,7 @@ The app reads UFS/eMMC geometry, parses GPT, validates readback sizes, and touch
 
 ---
 
-## 🎛 Firmware variant — how it works
+## Firmware variant — how it works
 
 1. Reads the `ztecfg` partition in EDL and saves a full image to the backup folder.
 2. Decodes the current 32-byte identifier at offset `4320`.
@@ -250,7 +250,7 @@ No bootloader unlock is needed, the serial number is not touched, but the partit
 
 ---
 
-## 🔒 Bootloader locking — read this
+## Bootloader locking — read this
 
 Locking is offered only for models with a native lock plan, and it **never** uses the EDL unlock exploit — only `fastboot flashing lock`.
 
@@ -265,7 +265,7 @@ A locked bootloader on modified firmware can hard-brick or bootloop the device.
 
 ---
 
-## 🧪 Tests
+## Tests
 
 Offline tests live in `source/tests/ZteToolbox.Tests` and run without a phone (a fake EDL/process layer is injected):
 
@@ -274,7 +274,7 @@ dotnet run --project source\tests\ZteToolbox.Tests
 ```
 
 ```text
-PASS  XML plan selects exactly rawprogram/patch files
+PASS  XML plan selects rawprogram only and rejects patch XML
 PASS  Synthetic GPT: alternate LBA, CRC and vbmeta_a removal
 PASS  flashabl unlock on NX769J slot b with fake EDL
 PASS  Failed frp write leaves manifest and pending marker
@@ -286,10 +286,15 @@ PASS  Full backup restores through the manifest preflight
 PASS  AVB restore is bound to the boot partition GPT LUN
 PASS  Flash plan rejects overlaps and hashes images
 PASS  Slot switch is refused on a single-slot model
+PASS  Slot switch rolls back all GPT copies on a write failure
+PASS  Pending restore marker distinguishes missing, valid and corrupt
 PASS  Model database exposes the 1.3.1 models and PQ83A01 alias
 PASS  Variant table parses and patches ztecfg at offset 4320
+PASS  Sparse parser validates chunks and rejects trailing bytes
+PASS  Variant flag treats zero and truncated data as unproven
+PASS  QCN backup identity gates restore
 
-14/14 tests passed.
+19/19 tests passed.
 ```
 
 The tests need `source\payload` (or `source\..\build\payload`). Create a junction if your payload lives elsewhere:
@@ -300,7 +305,7 @@ cmd /c mklink /J source\payload build\payload
 
 ---
 
-## 🛠 Build from source
+## Build from source
 
 Requirements: **.NET 10 SDK**, Windows x64.
 
@@ -319,7 +324,7 @@ The publish target copies `payload/` and `README.md` next to the executable. Ful
 
 ---
 
-## 📁 Repository layout
+## Repository layout
 
 ```text
 .
@@ -352,16 +357,21 @@ payload/
 
 ---
 
-## ⚠️ Safety
+## Safety
 
 **You are responsible for your own device.** This tool writes bootloaders, partitions and modem configuration.
 
-- Make a full EDL backup before any write operation.
+- Make a full EDL backup before any write operation. A full flash now refuses to start without a complete, hash-verified backup of the connected device.
 - Verify the exact model, region and firmware package. EDL cannot report the product code, so the app asks you to type the exact product before opening the programmer.
 - Never flash a package or boot image built for another model.
 - Never unplug USB or power off during EDL reads/writes.
 - Keep the safety backup until the phone boots normally.
-- Disconnect other phones: the app refuses ADB/fastboot writes when more than one device is visible.
+- Disconnect other phones: the app refuses ADB, fastboot and EDL writes when more than one target is visible.
+- Restore only accepts the exact XML manifest written by the backup. Missing, extra, duplicate or tampered XML/images are rejected before the programmer starts.
+- A corrupt or incomplete pending-recovery marker blocks every destructive operation until it is resolved; it is never deleted automatically.
+- Slot switching journals the original primary and backup GPT of every affected LUN and rolls all of them back if one write fails.
+- Full flash validates the live GPT, requires the complete backup, hashes the whole XML/image set immediately before Firehose, and verifies the GPT again after flashing.
+- QCN restore requires a sidecar hash and a matching product/serial token; an unverified import is a separate, explicit risk confirmation.
 - QCN restore, FRP/efisp clearing, slot switching and bootloader locking are the riskiest operations.
 - The bundled QDLoader test certificate is pinned by SHA-256 and shown before import; remove it from both Windows stores with the driver page when finished.
 
@@ -369,13 +379,13 @@ Validated on a RedMagic 9 (NX769J) running official firmware. Everything else is
 
 ---
 
-## 🔤 Localization
+## Localization
 
 English, Русский and 简体中文 (default: 简体中文) are embedded as JSON tables and switch live from the sidebar. Missing keys fall back to the English table, then to the hard-coded fallback string.
 
 ---
 
-## 🩺 Troubleshooting
+## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
@@ -390,7 +400,7 @@ English, Русский and 简体中文 (default: 简体中文) are embedded as
 
 ---
 
-## 📄 License
+## License
 
 The application source is released under the [MIT License](LICENSE).
 `payload/` contains third-party utilities (Qualcomm/Sahara/fh_loader, ADB/fastboot, Magisk tools, QCN tools, scrcpy) whose licenses and terms belong to their authors — see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Magisk is GPL-3.0; the bundled APK is redistributed unmodified.
@@ -399,7 +409,7 @@ This project is not affiliated with ZTE, Nubia or RedMagic. Flashing firmware ca
 
 ---
 
-## 💬 Русский / 中文
+## Русский / 中文
 
 <details>
 <summary><b>Кратко по-русски</b></summary>

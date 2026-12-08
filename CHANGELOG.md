@@ -36,6 +36,14 @@ Rebased on **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4) and rebuilt the
 - Patched boot images are checked against the actual bootloader state; boot/recovery images must carry a valid Android boot header and fit their partition.
 - The bundled test driver certificate is pinned to its audited SHA-256, shown before import, and can be removed from both Windows stores without changing Secure Boot or test signing.
 - 1.3.1 payload parity completed: all 15 `abl_unlock` resources, `NX789J\variantflag-test.csv`, the missing AVB UEFI image, and the original `abl_unlock.elf` naming for `efisp` models.
+- Restore now trusts only a format-2 manifest: every XML and image has a recorded length and SHA-256, the exact file set is enforced, path escapes are rejected, and the live GPT must match the saved layout before any write.
+- Pending-recovery markers are tri-state (`Missing` / `Valid` / `Corrupt`). A corrupt or unknown-version marker blocks destructive operations and is never deleted or overwritten automatically.
+- EDL slot switching is transactional: the original primary and backup GPT of every affected LUN are journaled before the first write, a failure stops the operation and rolls back all copies with readback verification; a failed rollback leaves a separate recovery marker.
+- Full flash now reads the live GPT, requires a complete backup of the same product and memory type, re-checks the exact rawprogram set against the live partition table, and re-hashes the complete snapshot immediately before Firehose.
+- QCN backups record product plus a SHA-256 serial token. QCN restore requires matching sidecars and identity; an unverified import needs an explicit destructive confirmation. The restore result reports that NV content was not read back.
+- Bootloader locking from ADB requires verified-boot state `green`; locking from fastboot requires the typed `LOCK` assertion because stock boot/init_boot cannot be inspected there. The app verifies `unlocked=no` after the command.
+- ADB partition writes check the `sync` result, and the unified target guard rejects multiple ADB devices before reading or writing a partition.
+- Secure Boot is reported as `Enabled`, `Disabled` or `Unknown` instead of treating an unreadable registry state as disabled.
 
 ### Removed
 

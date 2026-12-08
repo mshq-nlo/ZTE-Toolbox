@@ -12,7 +12,7 @@ internal static class Program
     {
         var tests = new (string Name, Func<Task> Run)[]
         {
-            ("XML plan selects exactly rawprogram/patch files", XmlPlanAsync),
+            ("XML plan selects rawprogram only and rejects patch XML", XmlPlanAsync),
             ("Synthetic GPT: alternate LBA, CRC and vbmeta_a removal", GptAsync),
             ("flashabl unlock on NX769J slot b with fake EDL", UnlockFlashablAsync),
             ("Failed frp write leaves manifest and pending marker", FailedUnlockAsync),
@@ -24,8 +24,13 @@ internal static class Program
             ("AVB restore is bound to the boot partition GPT LUN", AvbRestoreBindingAsync),
             ("Flash plan rejects overlaps and hashes images", FlashPlanValidationAsync),
             ("Slot switch is refused on a single-slot model", SlotSwitchSingleSlotAsync),
+            ("Slot switch rolls back all GPT copies on a write failure", SlotSwitchRollbackAsync),
+            ("Pending restore marker distinguishes missing, valid and corrupt", PendingMarkerStateAsync),
             ("Model database exposes the 1.3.1 models and PQ83A01 alias", ModelDatabaseAsync),
-            ("Variant table parses and patches ztecfg at offset 4320", VariantFlagAsync)
+            ("Variant table parses and patches ztecfg at offset 4320", VariantFlagAsync),
+            ("Sparse parser validates chunks and rejects trailing bytes", SparseImageAsync),
+            ("Variant flag treats zero and truncated data as unproven", VariantEmptyAsync),
+            ("QCN backup identity gates restore", QcnIdentityAsync)
         };
 
         var failures = 0;
@@ -51,7 +56,7 @@ internal static class Program
         return failures == 0 ? 0 : 1;
     }
 
-    private static Task XmlPlanAsync()
+    private static async Task XmlPlanAsync()
     {
         var root = NewTempFolder();
         try
@@ -82,10 +87,14 @@ internal static class Program
                     new XDocument(new XElement("data")).ToString());
             }
 
+            await TestAssert.ThrowsAsync<InvalidOperationException>(
+                () => Task.FromResult(FlashXmlPlanner.Build(root, EdlStorage.Ufs, requireAllLuns: true)),
+                "patch XML is rejected");
+            for (var i = 0; i < 6; i++) File.Delete(Path.Combine(root, $"patch{i}.xml"));
+
             var plan = FlashXmlPlanner.Build(root, EdlStorage.Ufs, requireAllLuns: true);
-            TestAssert.Equal(12, plan.Files.Count, "selected XML count");
-            var expected = string.Join(",", Enumerable.Range(0, 6)
-                .SelectMany(i => new[] { $"rawprogram{i}.xml", $"patch{i}.xml" }));
+            TestAssert.Equal(6, plan.Files.Count, "selected XML count");
+            var expected = string.Join(",", Enumerable.Range(0, 6).Select(i => $"rawprogram{i}.xml"));
             TestAssert.Equal(expected, plan.SendXmlArgument, "sendxml order");
             TestAssert.Equal(expected,
                 string.Join(",", plan.Files.Select(f => Path.GetFileName(f.Path))),
@@ -102,8 +111,6 @@ internal static class Program
         {
             TryDelete(root);
         }
-
-        return Task.CompletedTask;
     }
 
     private static async Task GptAsync()
@@ -423,6 +430,65 @@ internal static class Program
         TestAssert.Equal(0, env.Process.Writes.Count, "refused slot switch performs no write");
     }
 
+    private static async Task SlotSwitchRollbackAsync()
+    {
+        using var env = new TestEnvironment();
+        var model = env.LoadRedMagic9();
+        var session = env.NewSession();
+        var originalGpt = env.Process.GptBytes.ToArray();
+        env.Process.FailWriteLabelOnce = "BackupGPT";
+
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Operations.SetSlotEdlAsync(session, model, "b", CancellationToken.None),
+            "a failed backup GPT write must abort and roll back the slot switch");
+
+        var journalFolder = Directory.GetDirectories(env.Paths.BackupRoot, "gpt-slot-*").Single();
+        var journal = JsonSerializer.Deserialize<GptSlotJournal>(
+            File.ReadAllText(Path.Combine(journalFolder, "journal.json")))!;
+        TestAssert.True(journal.Entries.Count > 0, "the slot journal lists the affected LUNs");
+        TestAssert.True(journal.Entries.All(e => e.WriteStarted), "every write was journaled before it started");
+        TestAssert.True(journal.Entries.All(e => e.RolledBack), "every affected GPT copy was rolled back");
+        TestAssert.False(journal.Completed, "the failed transaction is not marked complete");
+        TestAssert.True(env.Operations.GetGptRecoveryState().Status == PendingRestoreStatus.Missing,
+            "a successful rollback does not leave a recovery marker");
+        TestAssert.True(originalGpt.AsSpan().SequenceEqual(env.Process.GptBytes),
+            "the GPT bytes are restored to the original state");
+    }
+
+    private static async Task PendingMarkerStateAsync()
+    {
+        using var env = new TestEnvironment();
+        var model = env.LoadRedMagic9();
+        var session = env.NewSession();
+        var manifest = await env.Operations.PrepareUnlockAsync(
+            session, model, "b", null, CancellationToken.None);
+
+        var state = env.Operations.GetPendingRestoreState();
+        TestAssert.True(state.Status == PendingRestoreStatus.Valid, "prepared unlock has a valid marker");
+        TestAssert.Equal(manifest.BackupFolder, state.Marker!.BackupFolder, "valid marker points to the backup");
+
+        var markerFile = Path.Combine(env.Paths.BackupRoot, "pending-restore.json");
+        var original = File.ReadAllText(markerFile);
+        File.WriteAllText(markerFile, "{ not valid json");
+        var corrupt = env.Operations.GetPendingRestoreState();
+        TestAssert.True(corrupt.Status == PendingRestoreStatus.Corrupt, "invalid JSON is reported as corrupt");
+        TestAssert.True(env.Operations.GetPendingRestore() is null,
+            "a corrupt marker is not exposed as a normal pending restore");
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+        {
+            env.Operations.EnsureNoDestructiveRecovery();
+            return Task.CompletedTask;
+        }, "a corrupt marker blocks destructive operations");
+        TestAssert.True(File.Exists(markerFile), "a corrupt marker is never deleted automatically");
+
+        File.WriteAllText(markerFile, original);
+        TestAssert.True(env.Operations.GetPendingRestoreState().Status == PendingRestoreStatus.Valid,
+            "restoring the marker text makes it valid again");
+        env.Operations.ClearPendingRestore(manifest.BackupFolder);
+        TestAssert.True(env.Operations.GetPendingRestoreState().Status == PendingRestoreStatus.Missing,
+            "the valid marker can be cleared after recovery");
+    }
+
     private static async Task FlashPlanValidationAsync()
     {
         var root = NewTempFolder();
@@ -551,6 +617,107 @@ internal static class Program
         TestAssert.Equal("GEN_CN", VariantFlagService.DecodeFlag(padded), "padded value decodes to GEN_CN");
 
         return Task.CompletedTask;
+    }
+
+    private static async Task SparseImageAsync()
+    {
+        var root = NewTempFolder();
+        try
+        {
+            using var memory = new MemoryStream();
+            using (var writer = new BinaryWriter(memory, System.Text.Encoding.UTF8, leaveOpen: true))
+            {
+                writer.Write(0xED26FF3Au);
+                writer.Write((ushort)1);
+                writer.Write((ushort)0);
+                writer.Write((ushort)28);
+                writer.Write((ushort)12);
+                writer.Write(4096u);
+                writer.Write(2u);
+                writer.Write(2u);
+                writer.Write(0u);
+                writer.Write((ushort)0xCAC1);
+                writer.Write((ushort)0);
+                writer.Write(1u);
+                writer.Write(12u + 4096u);
+                writer.Write(new byte[4096]);
+                writer.Write((ushort)0xCAC3);
+                writer.Write((ushort)0);
+                writer.Write(1u);
+                writer.Write(12u);
+            }
+
+            var valid = Path.Combine(root, "valid.img");
+            File.WriteAllBytes(valid, memory.ToArray());
+            var info = SparseImage.Validate(valid);
+            TestAssert.Equal(8192L, info.ExpandedSize, "expanded sparse size");
+            TestAssert.Equal(2L, info.BlockCount, "sparse block count");
+
+            var trailing = Path.Combine(root, "trailing.img");
+            File.WriteAllBytes(trailing, memory.ToArray().Concat(new byte[] { 0 }).ToArray());
+            await TestAssert.ThrowsAsync<InvalidDataException>(
+                () => Task.FromResult(SparseImage.Validate(trailing)),
+                "trailing sparse bytes are rejected");
+
+            var truncated = Path.Combine(root, "truncated.img");
+            File.WriteAllBytes(truncated, memory.ToArray().AsSpan(0, 40).ToArray());
+            await TestAssert.ThrowsAsync<InvalidDataException>(
+                () => Task.FromResult(SparseImage.Validate(truncated)),
+                "a truncated sparse chunk is rejected");
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static async Task VariantEmptyAsync()
+    {
+        var zero = new byte[VariantFlagService.FlagOffset + VariantFlagService.FlagLength];
+        using var stream = new MemoryStream(zero);
+        TestAssert.Equal("", VariantFlagService.ReadFlag(stream), "zero flag decodes as empty");
+
+        using var shortStream = new MemoryStream(new byte[VariantFlagService.FlagOffset]);
+        await TestAssert.ThrowsAsync<InvalidOperationException>(
+            () => Task.FromResult(VariantFlagService.ReadFlag(shortStream)),
+            "a short ztecfg image is rejected");
+    }
+
+    private static async Task QcnIdentityAsync()
+    {
+        using var env = new TestEnvironment();
+        var folder = Path.Combine(env.Root, "qcn");
+        Directory.CreateDirectory(folder);
+        var file = Path.Combine(folder, "NX769J.qcn");
+        var identity = new QcnDeviceIdentity("NX769J", "SERIAL-12345");
+        await env.Qcn.BackupAsync(7, file, identity);
+        TestAssert.True(File.Exists(file), "QCN backup file exists");
+
+        using var manifest = JsonDocument.Parse(File.ReadAllText(Path.ChangeExtension(file, ".json")));
+        var root = manifest.RootElement;
+        TestAssert.Equal("NX769J", root.GetProperty("Product").GetString(), "QCN product");
+        TestAssert.True(root.GetProperty("IdentityAvailable").GetBoolean(),
+            "QCN identity is recorded when a serial exists");
+        TestAssert.Equal(64, root.GetProperty("SerialHash").GetString()!.Length,
+            "QCN serial is stored as a SHA-256 token");
+
+        var rollback = Path.Combine(folder, "rollback.qcn");
+        var same = await env.Qcn.RestoreAsync(7, file,
+            new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback),
+            CancellationToken.None);
+        TestAssert.True(same.IdentityVerified, "a matching serial proves the QCN identity");
+        TestAssert.False(same.ContentVerified, "QCN content readback is reported as not performed");
+
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Qcn.RestoreAsync(7, file,
+                    new QcnRestoreOptions(new QcnDeviceIdentity("NX769J", "OTHER"),
+                        AllowUnverifiedImport: false, rollback), CancellationToken.None),
+            "a different serial is refused without an explicit override");
+
+        var unverified = await env.Qcn.RestoreAsync(7, file,
+            new QcnRestoreOptions(new QcnDeviceIdentity("NX769J", "OTHER"),
+                AllowUnverifiedImport: true, rollback), CancellationToken.None);
+        TestAssert.False(unverified.IdentityVerified, "an override stays unverified");
     }
 
     private static int IndexOf(IReadOnlyList<WriteRecord> writes, string label, string fileName)

@@ -150,8 +150,16 @@ public sealed class VariantFlagService
                 "The ztecfg image is smaller than the variant flag offset (4320 + 32 bytes).");
         stream.Seek(FlagOffset, SeekOrigin.Begin);
         var buffer = new byte[FlagLength];
-        var read = stream.Read(buffer, 0, buffer.Length);
-        return DecodeFlag(buffer.AsSpan(0, read));
+        var read = 0;
+        while (read < buffer.Length)
+        {
+            var count = stream.Read(buffer, read, buffer.Length - read);
+            if (count == 0)
+                throw new InvalidDataException(
+                    "The ztecfg image ended before the complete 32-byte variant flag was read.");
+            read += count;
+        }
+        return DecodeFlag(buffer);
     }
 
     /// <summary>Overwrites the 32 bytes at the offset with the selected variant.</summary>

@@ -32,6 +32,7 @@ public sealed class FakeProcessRunner : IProcessRunner
     public List<string> Reboots { get; } = [];
     public bool FailFrpWrite { get; set; }
     public bool FailAblWrite { get; set; }
+    public string? FailWriteLabelOnce { get; set; }
     public string? CancelAfterWriteFileName { get; set; }
     public bool GptFailLun0 { get; set; } = true;
     public byte[] GptBytes { get; set; } = GptSynthetic.CreateDefault();
@@ -55,6 +56,7 @@ public sealed class FakeProcessRunner : IProcessRunner
         {
             "fh_loader.exe" => HandleFhLoader(args),
             "gpttool.exe" => HandleGptTool(args),
+            "qcntool.exe" => HandleQcnTool(args),
             _ => Ok()
         };
         return Task.FromResult(result);
@@ -116,6 +118,12 @@ public sealed class FakeProcessRunner : IProcessRunner
         var sourcePath = Path.Combine(search, fileName);
         Writes.Add(new WriteRecord(label, fileName, sourcePath, lun, start, sectors));
 
+        if (FailWriteLabelOnce is not null
+            && label.Equals(FailWriteLabelOnce, StringComparison.OrdinalIgnoreCase))
+        {
+            FailWriteLabelOnce = null;
+            return Fail("Simulated failure while writing " + label + ".");
+        }
         if (FailAblWrite && fileName.Equals("abl_unlock.elf", StringComparison.OrdinalIgnoreCase))
             return Fail("Simulated failure while writing abl_unlock.elf.");
         if (FailFrpWrite && fileName.Equals("frp_unlock.img", StringComparison.OrdinalIgnoreCase))
@@ -205,6 +213,24 @@ public sealed class FakeProcessRunner : IProcessRunner
         }
 
         File.WriteAllBytes(output, data);
+        return Ok();
+    }
+
+    private static ProcessResult HandleQcnTool(IReadOnlyList<string> args)
+    {
+        if (args.Contains("-r", StringComparer.OrdinalIgnoreCase))
+        {
+            var folder = Arg(args, "-f");
+            var name = Arg(args, "-n");
+            if (folder is null || name is null)
+                return Fail("QCNTool read command has no -f/-n arguments.");
+            Directory.CreateDirectory(folder);
+            File.WriteAllBytes(Path.Combine(folder, name), Enumerable.Range(0, 1024)
+                .Select(i => (byte)(i * 17)).ToArray());
+            return new ProcessResult(0, "Reading QCN from phone... OK", "", false, false);
+        }
+        if (args.Contains("-w", StringComparer.OrdinalIgnoreCase))
+            return new ProcessResult(0, "Writing Data File to phone... OK", "", false, false);
         return Ok();
     }
 
