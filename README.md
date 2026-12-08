@@ -38,12 +38,15 @@ Grab the latest archive from the [**Releases**](../../releases/latest) page:
 
 | File | Contents |
 |---|---|
-| `ZTE-Toolbox-2.0.0-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + docs |
+| `ZTE-Toolbox-2.0.0-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
+| `ZTE-Toolbox-2.0.0-single.exe` | One self-contained executable with the whole payload embedded |
 
-Unpack the whole folder, keep `payload` next to the executable, and run `ZteToolbox.exe` **as administrator**.
-The binary payload is not stored in git — it is attached to the release only.
+The 7z archive has no documentation files: unpack it completely and keep `payload` next to the executable.
+The single-file build needs no `payload` folder — on first launch it extracts the bundled payload to
+`%LOCALAPPDATA%\ZteToolbox\payload\<version>` and reuses that copy afterward.
+Run either build **as administrator**. The binary payload is not stored in git — it is attached to the release only.
 
-> **SHA-256** of the release archive is published in the release notes.
+> **SHA-256** of both release assets is published in the release notes.
 
 ---
 
@@ -184,9 +187,9 @@ A wrong variant does not unlock anything, but it can leave the phone on a themed
 
 ## Quick start
 
-1. **Download** the archive from [Releases](../../releases/latest) and extract it completely.
-2. Keep `payload/` next to `ZteToolbox.exe` — the app refuses to start without it.
-3. Right-click `ZteToolbox.exe` → **Run as administrator** (needed for drivers, EDL and Windows test-signing state).
+1. **Download** either the 7z archive or the single-file executable from [Releases](../../releases/latest).
+2. For the 7z build, extract it completely and keep `payload/` next to `ZteToolbox.exe`; the single-file build extracts its embedded payload automatically.
+3. Right-click the executable → **Run as administrator** (needed for drivers, EDL and Windows test-signing state).
 4. Pick the **exact** model in the model selector. The list uses English names and the product codes from `dev.csv`.
 5. Connect the phone; the header and **Overview** page show the detected mode.
 6. Choose a page. Destructive actions ask twice and create a backup first.
@@ -313,14 +316,25 @@ Requirements: **.NET 10 SDK**, Windows x64.
 dotnet build   source\ZteToolbox.csproj -c Debug
 dotnet run  --project source\tests\ZteToolbox.Tests
 
+# Portable folder: ZteToolbox.exe + payload/
 dotnet publish source\ZteToolbox.csproj -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=true `
+  -p:IncludeNativeLibrariesForSelfExtract=true `
+  -p:EnableCompressionInSingleFile=true `
+  -p:DebugType=None -p:DebugSymbols=false
+
+# All-in-one executable with the payload embedded
+dotnet publish source\ZteToolbox.csproj -c Release -r win-x64 --self-contained true `
+  -p:EmbedPayload=true `
   -p:PublishSingleFile=true `
   -p:IncludeNativeLibrariesForSelfExtract=true `
   -p:EnableCompressionInSingleFile=true `
   -p:DebugType=None -p:DebugSymbols=false
 ```
 
-The publish target copies `payload/` and `README.md` next to the executable. Full notes: [`source/BUILD-FROM-SOURCE.txt`](source/BUILD-FROM-SOURCE.txt).
+The first publish command copies `payload/` next to the executable. The second bundles it into
+`ZteToolbox.exe`, which extracts to `%LOCALAPPDATA%\ZteToolbox\payload\<version>` on first launch.
+Full notes: [`source/BUILD-FROM-SOURCE.txt`](source/BUILD-FROM-SOURCE.txt).
 
 ---
 

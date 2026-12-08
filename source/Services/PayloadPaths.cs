@@ -19,8 +19,10 @@ public sealed class PayloadPaths
     public PayloadPaths(SettingsService settings)
     {
         Root = FindPayloadRoot()
+            ?? EmbeddedPayload.TryExtract()
             ?? throw new DirectoryNotFoundException(
-                "The bundled payload folder was not found. Keep the 'payload' folder next to ZteToolbox.exe.");
+                "The bundled payload folder was not found. Keep the 'payload' folder next to " +
+                "ZteToolbox.exe, or use the single-file build that embeds the payload.");
 
         ToolsDirectory = Path.Combine(Root, "tools");
         ResDirectory = Path.Combine(Root, "res");

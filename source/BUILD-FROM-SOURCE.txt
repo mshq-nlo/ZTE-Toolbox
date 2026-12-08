@@ -18,17 +18,27 @@ ZteToolbox.csproj. Папка payload (ADB/fastboot/EDL/scrcpy и т.д.) нам
    в корне исходников:
    dotnet run --project tests\ZteToolbox.Tests
 
-5. Для компактного релиза выполните:
+5. Для компактного релиза (exe + payload) выполните:
    dotnet publish -c Release -r win-x64 --self-contained true `
      -p:PublishSingleFile=true `
      -p:IncludeNativeLibrariesForSelfExtract=true `
      -p:EnableCompressionInSingleFile=true `
      -p:DebugType=None -p:DebugSymbols=false
 
-Готовый одиночный файл появится в:
+6. Для одного exe со встроенным payload добавьте -p:EmbedPayload=true:
+   dotnet publish -c Release -r win-x64 --self-contained true `
+     -p:EmbedPayload=true `
+     -p:PublishSingleFile=true `
+     -p:IncludeNativeLibrariesForSelfExtract=true `
+     -p:EnableCompressionInSingleFile=true `
+     -p:DebugType=None -p:DebugSymbols=false
+
+Готовый файл появится в:
    bin\Release\net10.0-windows\win-x64\publish
 
-Вместе с ним должны лежать ZteToolbox.exe, payload\ и README.md.
+Для сборки с payload рядом должны лежать ZteToolbox.exe и payload\.
+Одиночная сборка при первом запуске распаковывает payload в
+%LOCALAPPDATA%\ZteToolbox\payload\<версия>.
 Запускайте ZteToolbox.exe только от имени администратора.
 Не запускайте приложение через dotnet или PowerShell — это может
 потребовать лишних прав и создать окно терминала.

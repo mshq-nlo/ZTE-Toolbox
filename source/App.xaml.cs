@@ -35,7 +35,8 @@ public partial class App : Application
         {
             MessageBox.Show(
                 "ZTE Toolbox could not start.\n\n" + ex.Message +
-                "\n\nMake sure the 'payload' folder is next to ZteToolbox.exe.",
+                "\n\nKeep the 'payload' folder next to ZteToolbox.exe, or use the single-file build " +
+                "that embeds the payload.",
                 "ZTE Toolbox", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
             return;

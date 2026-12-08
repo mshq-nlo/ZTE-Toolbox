@@ -33,17 +33,27 @@
   <ItemGroup>
     <EmbeddedResource Include="Localization\*.json" />
     <Resource Include="Resources\ZteToolbox.ico" />
+    <EmbeddedResource Condition="'$(EmbedPayload)' == 'true'"
+                      Include="$(IntermediateOutputPath)payload.zip"
+                      LogicalName="ZteToolbox.payload.zip" />
   </ItemGroup>
 
-  <Target Name="CopyPayloadOnPublish" AfterTargets="Publish">
+  <Target Name="PackEmbeddedPayload" BeforeTargets="PrepareResources"
+          Condition="'$(EmbedPayload)' == 'true'">
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <ZipDirectory SourceDirectory="$(MSBuildProjectDirectory)\payload"
+                  DestinationFile="$(IntermediateOutputPath)payload.zip"
+                  Overwrite="true" />
+  </Target>
+
+  <Target Name="CopyPayloadOnPublish" AfterTargets="Publish"
+          Condition="'$(EmbedPayload)' != 'true'">
     <ItemGroup>
       <PayloadFiles Include="$(MSBuildProjectDirectory)\payload\**\*" />
     </ItemGroup>
     <Copy SourceFiles="@(PayloadFiles)"
           DestinationFiles="@(PayloadFiles->'$(PublishDir)payload\%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" />
-    <Copy SourceFiles="$(MSBuildProjectDirectory)\README.md"
-          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
   </Target>
 
 </Project>

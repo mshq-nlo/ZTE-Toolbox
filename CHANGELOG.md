@@ -22,6 +22,7 @@ Rebased on **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4) and rebuilt the
 - Two offline tests: model-database coverage/aliases and the `ztecfg` variant patch round-trip.
 - Repository files: rewritten `README.md` with badges, screenshots and a supported-model table, `CHANGELOG.md`, `LICENSE`, `THIRD-PARTY-NOTICES.md`, issue templates and `docs/screenshots/`.
 - Sidebar entries now expose readable UI Automation names.
+- Two release packages: a slim 7z with `ZteToolbox.exe`, `payload/` and `LICENSE` (no docs), and an all-in-one single-file executable with the payload embedded and extracted to `%LOCALAPPDATA%\ZteToolbox\payload\<version>` on first launch.
 
 ### Changed
 
