@@ -15,5 +15,6 @@ source/payload/
 # Release artifacts
 *.7z
 *.zip
+ZTE-Toolbox-*.exe
 build/
 .tmp/
