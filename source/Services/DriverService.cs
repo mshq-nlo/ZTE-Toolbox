@@ -1,11 +1,23 @@
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32;
 
 namespace ZteToolbox.Services;
 
+public sealed record DriverCertificateInfo(
+    string Subject,
+    string Issuer,
+    string Thumbprint,
+    DateTime NotAfter,
+    string Sha256);
+
 public sealed class DriverService
 {
+    private const string ExpectedCertificateSha256 =
+        "D7F2C685F0AADF936BF6CC96C8FF5A9BB79973C6A0BC9DDD98F30813F20760F6";
+
     private readonly IProcessRunner _process;
     private readonly PayloadPaths _paths;
     private readonly LogService _log;
@@ -62,10 +74,43 @@ public sealed class DriverService
         return "installed";
     }
 
+    public DriverCertificateInfo? TryReadCertificateInfo()
+    {
+        if (!File.Exists(Certificate)) return null;
+        try
+        {
+            using var cert = X509CertificateLoader.LoadCertificateFromFile(Certificate);
+            var sha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Certificate)));
+            return new DriverCertificateInfo(cert.Subject, cert.Issuer,
+                cert.Thumbprint, cert.NotAfter, sha);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("driver-cert", "Could not read the bundled certificate: " + ex.Message);
+            return null;
+        }
+    }
+
     public async Task<bool> InstallQualcommDriverAsync(CancellationToken ct = default)
     {
         if (!File.Exists(Amd64Inf))
             throw new FileNotFoundException("The bundled qcser.inf driver was not found.", Amd64Inf);
+
+        var certificate = TryReadCertificateInfo()
+            ?? throw new InvalidDataException(
+                "The bundled qcusbtest.cer certificate is missing or unreadable. " +
+                "Refusing to install a driver without its test certificate.");
+        if (!certificate.Sha256.Equals(ExpectedCertificateSha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                "The bundled test certificate does not match the audited release (SHA-256 " +
+                certificate.Sha256 + "). Refusing to add an unexpected certificate to the Windows stores.");
+        if (certificate.NotAfter <= DateTime.Now)
+            throw new InvalidDataException(
+                "The bundled test certificate expired on " + certificate.NotAfter.ToString("u") + ".");
+        _log.Info("driver-cert",
+            $"Certificate subject: {certificate.Subject}; issuer: {certificate.Issuer}; " +
+            $"thumbprint: {certificate.Thumbprint}; SHA-256: {certificate.Sha256}; " +
+            $"valid until: {certificate.NotAfter:u}");
 
         if (IsSecureBootEnabled)
             _log.Warn("driver", "Secure Boot is enabled. A test-signed kernel driver may not load until Secure Boot is disabled.");
@@ -101,9 +146,36 @@ public sealed class DriverService
         var result = await _process.RunAsync(certutil, ["-addstore", "-f", store, Certificate],
             source: "driver-cert", timeout: TimeSpan.FromMinutes(1), cancellationToken: ct);
         if (!result.Success)
-            _log.Warn("driver-cert", $"Certificate import into {store} returned an error: {result.Combined}");
-        else
-            _log.Info("driver-cert", $"Test certificate added to {store}.");
+            throw new InvalidOperationException(
+                $"Certificate import into LocalMachine\\{store} failed: " + result.Combined);
+        _log.Info("driver-cert", $"Test certificate added to LocalMachine\\{store}.");
+    }
+
+    public async Task<bool> RemoveCertificateAsync(CancellationToken ct = default)
+    {
+        var certificate = TryReadCertificateInfo();
+        if (certificate is null)
+            throw new InvalidDataException("The bundled qcusbtest.cer certificate is missing or unreadable.");
+        if (!certificate.Sha256.Equals(ExpectedCertificateSha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                "The bundled certificate does not match the audited release. Refusing to remove an unexpected certificate.");
+        var certutil = Path.Combine(Environment.SystemDirectory, "certutil.exe");
+        var ok = true;
+        foreach (var store in new[] { "Root", "TrustedPublisher" })
+        {
+            var result = await _process.RunAsync(certutil,
+                ["-delstore", store, certificate.Thumbprint], source: "driver-cert",
+                timeout: TimeSpan.FromMinutes(1), cancellationToken: ct);
+            if (result.Success)
+                _log.Info("driver-cert", $"Certificate removed from LocalMachine\\{store}.");
+            else
+            {
+                ok = false;
+                _log.Warn("driver-cert",
+                    $"Certificate removal from LocalMachine\\{store} returned an error: " + result.Combined);
+            }
+        }
+        return ok;
     }
 
     public async Task<bool> SetTestSigningAsync(bool enabled, CancellationToken ct = default)

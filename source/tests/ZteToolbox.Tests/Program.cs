@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.Json;
 using System.Xml.Linq;
 using ZteToolbox.Models;
 using ZteToolbox.Services;
@@ -15,6 +16,14 @@ internal static class Program
             ("Synthetic GPT: alternate LBA, CRC and vbmeta_a removal", GptAsync),
             ("flashabl unlock on NX769J slot b with fake EDL", UnlockFlashablAsync),
             ("Failed frp write leaves manifest and pending marker", FailedUnlockAsync),
+            ("Cancellation after the first unlock write still restores", CancelledUnlockRecoveryAsync),
+            ("Boot/recovery images must have an Android header", BootImageHeaderAsync),
+            ("Full backup tamper is rejected before any write", FullBackupTamperAsync),
+            ("Full backup path traversal is rejected", FullBackupTraversalAsync),
+            ("Full backup restores through the manifest preflight", FullRestoreAsync),
+            ("AVB restore is bound to the boot partition GPT LUN", AvbRestoreBindingAsync),
+            ("Flash plan rejects overlaps and hashes images", FlashPlanValidationAsync),
+            ("Slot switch is refused on a single-slot model", SlotSwitchSingleSlotAsync),
             ("Model database exposes the 1.3.1 models and PQ83A01 alias", ModelDatabaseAsync),
             ("Variant table parses and patches ztecfg at offset 4320", VariantFlagAsync)
         };
@@ -194,7 +203,7 @@ internal static class Program
         ToolboxOperations.SaveUnlockManifest(manifest.BackupFolder, manifest);
         env.Process.Writes.Clear();
         await env.Operations.RestoreUnlockBackupAsync(
-            session, manifest.BackupFolder, manifest, CancellationToken.None);
+            session, manifest.BackupFolder, manifest, model, CancellationToken.None);
 
         var restore = env.Process.Writes.ToList();
         var frpRestore = IndexOf(restore, "frp", "frp.img");
@@ -220,7 +229,7 @@ internal static class Program
             secondSession, model, "b", null, CancellationToken.None);
         env.Process.Writes.Clear();
         await env.Operations.RestoreUnlockBackupAsync(
-            secondSession, second.BackupFolder, second, CancellationToken.None);
+            secondSession, second.BackupFolder, second, model, CancellationToken.None);
         TestAssert.False(env.Process.Writes.Any(w => w.FileName == "misc_wipedata.img"),
             "wipe flag is not written without confirmation");
     }
@@ -253,6 +262,214 @@ internal static class Program
             "abl write was attempted");
         TestAssert.True(env.Process.Writes.Any(w => w.FileName == "frp_unlock.img"),
             "frp write was attempted");
+    }
+
+    private static async Task CancelledUnlockRecoveryAsync()
+    {
+        using var env = new TestEnvironment();
+        var model = env.LoadRedMagic9();
+        var session = env.NewSession();
+        env.Process.CancelAfterWriteFileName = "abl_unlock.elf";
+
+        await TestAssert.ThrowsAsync<OperationCanceledException>(() =>
+                env.Operations.PrepareUnlockAsync(session, model, "b", null, CancellationToken.None),
+            "cancellation immediately after the first write must abort the unlock");
+
+        var manifestFile = Directory.GetFiles(env.Paths.BackupRoot, "unlock-backup.json",
+            SearchOption.AllDirectories).Single();
+        var manifest = ToolboxOperations.LoadUnlockManifest(Path.GetDirectoryName(manifestFile)!);
+        TestAssert.True(manifest is not null, "manifest is readable after cancellation");
+        TestAssert.True(manifest!.BackupComplete, "safety backup was complete before the write");
+        TestAssert.False(manifest.Completed, "cancelled unlock is not complete");
+        TestAssert.Equal("backup-complete", manifest.LastStep, "manifest stops before the unrecorded write");
+        TestAssert.True(env.Process.Writes.Any(w => w.FileName == "abl_unlock.elf"),
+            "the first write happened before cancellation");
+
+        var marker = env.Operations.GetPendingRestore();
+        TestAssert.True(marker is not null, "pending restore marker survives cancellation");
+        TestAssert.Equal(manifest.BackupFolder, marker!.BackupFolder,
+            "pending marker points to the safety backup");
+
+        env.Process.Writes.Clear();
+        await env.Operations.RestoreUnlockBackupAsync(
+            session, manifest.BackupFolder, manifest, model, CancellationToken.None);
+        TestAssert.True(env.Process.Writes.Any(w => w.FileName == "frp.img"),
+            "recovery restores frp from the safety backup");
+        TestAssert.True(env.Process.Writes.Any(w => w.FileName == "abl_b.img"),
+            "recovery restores abl from the safety backup");
+        TestAssert.True(env.Operations.GetPendingRestore() is null,
+            "pending marker is cleared after recovery");
+    }
+
+    private static async Task BootImageHeaderAsync()
+    {
+        using var env = new TestEnvironment();
+        var model = env.LoadRedMagic9();
+        var session = env.NewSession();
+        var invalid = Path.Combine(env.Root, "not-a-boot.img");
+        await File.WriteAllBytesAsync(invalid, "plain text"u8.ToArray());
+        env.Process.Writes.Clear();
+
+        await TestAssert.ThrowsAsync<InvalidDataException>(() =>
+                env.Operations.FlashBootAsync(session, model, invalid, "b", CancellationToken.None),
+            "a boot write without an Android header must be rejected");
+        await TestAssert.ThrowsAsync<InvalidDataException>(() =>
+                env.Operations.FlashRecoveryAsync(session, model, "b", invalid, false,
+                    CancellationToken.None),
+            "a recovery write without an Android header must be rejected");
+        TestAssert.Equal(0, env.Process.Writes.Count,
+            "invalid boot/recovery images cause no partition writes");
+    }
+
+    private static async Task FullBackupTamperAsync()
+    {
+        using var env = new TestEnvironment();
+        var model = env.LoadRedMagic9();
+        var session = env.NewSession();
+        var manifest = await env.Operations.BackupAllAsync(
+            session, model, "b", includeUserData: false, null, CancellationToken.None);
+        TestAssert.True(manifest.IsComplete, "backup is complete");
+        TestAssert.Equal(manifest.Partitions.Count, manifest.ExpectedPartitions, "expected partition count");
+        TestAssert.True(manifest.GptFiles.Count > 0, "GPT files are hashed");
+
+        var image = manifest.Partitions.First(p => p.File.StartsWith("images/", StringComparison.Ordinal));
+        var imagePath = Path.Combine(manifest.BackupFolder, image.File);
+        var bytes = File.ReadAllBytes(imagePath);
+        bytes[bytes.Length / 2] ^= 0xFF;
+        File.WriteAllBytes(imagePath, bytes);
+
+        env.Process.Writes.Clear();
+        await TestAssert.ThrowsAsync<InvalidDataException>(() =>
+                env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true,
+                    null, CancellationToken.None),
+            "tampered full backup must be rejected");
+        TestAssert.Equal(0, env.Process.Writes.Count, "no write happens before full backup validation");
+    }
+
+    private static async Task FullBackupTraversalAsync()
+    {
+        using var env = new TestEnvironment();
+        var model = env.LoadRedMagic9();
+        var session = env.NewSession();
+        var manifest = await env.Operations.BackupAllAsync(
+            session, model, "b", includeUserData: false, null, CancellationToken.None);
+        manifest.Partitions[0].File = "../escape.img";
+        File.WriteAllText(Path.Combine(manifest.BackupFolder, "backup.json"),
+            JsonSerializer.Serialize(manifest, new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                PropertyNameCaseInsensitive = true
+            }));
+
+        env.Process.Writes.Clear();
+        await TestAssert.ThrowsAsync<InvalidDataException>(() =>
+                env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true,
+                    null, CancellationToken.None),
+            "path traversal in a full backup must be rejected");
+        TestAssert.Equal(0, env.Process.Writes.Count, "no write happens before path validation");
+    }
+
+    private static async Task FullRestoreAsync()
+    {
+        using var env = new TestEnvironment();
+        env.Process.GptLun = 0;
+        var model = env.LoadRedMagic9();
+        var session = env.NewSession();
+        var manifest = await env.Operations.BackupAllAsync(
+            session, model, "b", includeUserData: false, null, CancellationToken.None);
+
+        env.Process.Writes.Clear();
+        await env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true,
+            null, CancellationToken.None);
+        TestAssert.True(env.Process.Writes.Any(w => w.Label == "PrimaryGPT"), "GPT was rewritten");
+        TestAssert.True(env.Process.Writes.Count > 0, "full restore produced writes");
+    }
+
+    private static async Task AvbRestoreBindingAsync()
+    {
+        var gpt = GptSynthetic.Create(
+            ("init_boot_b", 1000, 1999),
+            ("frp", 600, 727),
+            ("misc", 760, 761),
+            ("vbmeta_a", 800, 801),
+            ("pvmfw_b", 900, 901));
+        using var env = new TestEnvironment(gpt);
+        var model = env.LoadModel("NX799J");
+        TestAssert.Equal("init_boot", model.BootPartition, "NX799J boot partition");
+        var session = env.NewSession();
+        var manifest = await env.Operations.PrepareUnlockAsync(
+            session, model, "b", null, CancellationToken.None);
+        TestAssert.Equal(4, manifest.GptLun, "AVB GPT is the boot partition LUN");
+        TestAssert.True(manifest.GptOriginalFile is not null, "original GPT was saved");
+        TestAssert.True(env.Process.Writes.Any(w => w.Label == "BackupGPT"),
+            "modified backup GPT was written during unlock");
+
+        env.Process.Writes.Clear();
+        await env.Operations.RestoreUnlockBackupAsync(
+            session, manifest.BackupFolder, manifest, model, CancellationToken.None);
+        TestAssert.Equal(2, env.Process.BootableDriveValues.Last(), "slot b bootable value");
+        TestAssert.True(env.Operations.GetPendingRestore() is null, "pending marker cleared");
+    }
+
+    private static async Task SlotSwitchSingleSlotAsync()
+    {
+        using var env = new TestEnvironment();
+        var model = env.LoadModel("P636A01");
+        TestAssert.False(model.IsAB, "P636A01 is not A/B");
+        var session = env.NewSession();
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Operations.SetSlotEdlAsync(session, model, "a", CancellationToken.None),
+            "single-slot model must not change slots");
+        TestAssert.Equal(0, env.Process.Writes.Count, "refused slot switch performs no write");
+    }
+
+    private static async Task FlashPlanValidationAsync()
+    {
+        var root = NewTempFolder();
+        try
+        {
+            var image = Path.Combine(root, "boot.img");
+            File.WriteAllBytes(image, new byte[4096]);
+            var overlap = new XDocument(new XElement("data",
+                new XElement("program",
+                    new XAttribute("SECTOR_SIZE_IN_BYTES", 4096),
+                    new XAttribute("filename", "boot.img"),
+                    new XAttribute("label", "boot_a"),
+                    new XAttribute("physical_partition_number", 0),
+                    new XAttribute("start_sector", 0),
+                    new XAttribute("num_partition_sectors", 1)),
+                new XElement("program",
+                    new XAttribute("SECTOR_SIZE_IN_BYTES", 4096),
+                    new XAttribute("filename", "boot.img"),
+                    new XAttribute("label", "boot_b"),
+                    new XAttribute("physical_partition_number", 0),
+                    new XAttribute("start_sector", 0),
+                    new XAttribute("num_partition_sectors", 1))));
+            File.WriteAllText(Path.Combine(root, "rawprogram0.xml"), overlap.ToString());
+            await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                    Task.FromResult(FlashXmlPlanner.Build(root, EdlStorage.Ufs, requireAllLuns: false)),
+                "overlapping flash ranges must be rejected");
+
+            var valid = new XDocument(new XElement("data",
+                new XElement("program",
+                    new XAttribute("SECTOR_SIZE_IN_BYTES", 4096),
+                    new XAttribute("filename", "boot.img"),
+                    new XAttribute("label", "boot_a"),
+                    new XAttribute("physical_partition_number", 0),
+                    new XAttribute("start_sector", 0),
+                    new XAttribute("num_partition_sectors", 1))));
+            File.WriteAllText(Path.Combine(root, "rawprogram0.xml"), valid.ToString());
+            var plan = FlashXmlPlanner.Build(root, EdlStorage.Ufs, requireAllLuns: false);
+            var hashes = await plan.ComputeImageHashesAsync(CancellationToken.None);
+            TestAssert.Equal(1, hashes.Count, "one image hash");
+            var expected = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(image)));
+            TestAssert.Equal(expected, hashes[0].Sha256, "flash preflight SHA-256");
+        }
+        finally
+        {
+            TryDelete(root);
+        }
     }
 
     private static Task ModelDatabaseAsync()

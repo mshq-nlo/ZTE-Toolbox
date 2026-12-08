@@ -278,10 +278,18 @@ PASS  XML plan selects exactly rawprogram/patch files
 PASS  Synthetic GPT: alternate LBA, CRC and vbmeta_a removal
 PASS  flashabl unlock on NX769J slot b with fake EDL
 PASS  Failed frp write leaves manifest and pending marker
+PASS  Cancellation after the first unlock write still restores
+PASS  Boot/recovery images must have an Android header
+PASS  Full backup tamper is rejected before any write
+PASS  Full backup path traversal is rejected
+PASS  Full backup restores through the manifest preflight
+PASS  AVB restore is bound to the boot partition GPT LUN
+PASS  Flash plan rejects overlaps and hashes images
+PASS  Slot switch is refused on a single-slot model
 PASS  Model database exposes the 1.3.1 models and PQ83A01 alias
 PASS  Variant table parses and patches ztecfg at offset 4320
 
-6/6 tests passed.
+14/14 tests passed.
 ```
 
 The tests need `source\payload` (or `source\..\build\payload`). Create a junction if your payload lives elsewhere:
@@ -349,11 +357,13 @@ payload/
 **You are responsible for your own device.** This tool writes bootloaders, partitions and modem configuration.
 
 - Make a full EDL backup before any write operation.
-- Verify the exact model, region and firmware package.
+- Verify the exact model, region and firmware package. EDL cannot report the product code, so the app asks you to type the exact product before opening the programmer.
 - Never flash a package or boot image built for another model.
 - Never unplug USB or power off during EDL reads/writes.
 - Keep the safety backup until the phone boots normally.
+- Disconnect other phones: the app refuses ADB/fastboot writes when more than one device is visible.
 - QCN restore, FRP/efisp clearing, slot switching and bootloader locking are the riskiest operations.
+- The bundled QDLoader test certificate is pinned by SHA-256 and shown before import; remove it from both Windows stores with the driver page when finished.
 
 Validated on a RedMagic 9 (NX769J) running official firmware. Everything else is implemented from the upstream scripts and the documented flows — treat untested models as unverified until you try them on a non-critical device.
 

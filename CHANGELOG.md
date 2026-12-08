@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
-## [2.0.0] — 2026-11-28
+## [2.0.0] — 2026-12-08
 
 Rebased on **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4) and rebuilt the repository presentation.
 
@@ -31,11 +31,15 @@ Rebased on **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4) and rebuilt the
 - Model database rebuilt from 1.3.1: 39 models (was 35), UTF-8 with BOM, blank lines between rows.
 - English names for `P636A01` and `ailsa_ii`, plus a `Snapdragon 7 Gen 1` mapping.
 - Version bumped to `2.0.0` in the project file, the UI and the documentation.
+- Destructive writes are now fail-closed: pre-write partition backups with SHA-256, full readback verification, immutable flash preflight, typed EDL target confirmation, and a hard block when multiple ADB/fastboot devices are connected.
+- Unlock recovery now records `backup-complete` / `payload-written` / `bootloader-confirmed` / `recovery-required` states, keeps the pending marker, and restores with a token independent of the cancelled operation.
+- Patched boot images are checked against the actual bootloader state; boot/recovery images must carry a valid Android boot header and fit their partition.
+- The bundled test driver certificate is pinned to its audited SHA-256, shown before import, and can be removed from both Windows stores without changing Secure Boot or test signing.
+- 1.3.1 payload parity completed: all 15 `abl_unlock` resources, `NX789J\variantflag-test.csv`, the missing AVB UEFI image, and the original `abl_unlock.elf` naming for `efisp` models.
 
 ### Removed
 
 - The obsolete `PQ83A01` payload folder (its programmer is now `NX769J`).
-- The upstream debug artifact `NX789J\variantflag-test.csv`.
 
 ---
 

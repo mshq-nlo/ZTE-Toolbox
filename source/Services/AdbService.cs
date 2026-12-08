@@ -60,8 +60,31 @@ public sealed class AdbService
             .Any(line => line.Trim().Equals("package:" + package, StringComparison.OrdinalIgnoreCase));
     }
 
+    public async Task<IReadOnlyList<string>> DevicesAsync(CancellationToken ct = default)
+    {
+        var result = await RunAsync("", ["devices"], timeout: TimeSpan.FromSeconds(8),
+            ct: ct, mirror: false);
+        return result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Trim())
+            .Where(l => l.Length > 0
+                        && !l.StartsWith("List of devices", StringComparison.OrdinalIgnoreCase)
+                        && !l.StartsWith("* daemon", StringComparison.OrdinalIgnoreCase))
+            .Select(l => l.Split('\t', ' ')[0])
+            .ToList();
+    }
+
     public async Task EnsureRootAsync(string serial, CancellationToken ct = default)
     {
+        var devices = await DevicesAsync(ct);
+        if (devices.Count > 1)
+            throw new InvalidOperationException(
+                "More than one Android device is connected. Disconnect all but the target phone " +
+                "and retry. Refusing to guess which device to modify.\n\nDetected: "
+                + string.Join(", ", devices));
+        if (devices.Count == 1
+            && !devices[0].Equals(serial, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"The connected ADB device is {devices[0]}, not the selected device {serial}. Reconnect and scan again.");
         if (await IsRootAsync(serial, ct)) return;
         throw new InvalidOperationException(
             "Root access is required for this operation. Open Magisk/KernelSU and grant root to ADB shell.");
@@ -141,18 +164,37 @@ public sealed class AdbService
                    ?? throw new InvalidOperationException($"Partition '{partition}' was not found under /dev/block/by-name.");
 
         if (!File.Exists(source)) throw new FileNotFoundException("Image not found", source);
+        if (EdlService.IsSparse(source))
+            throw new InvalidOperationException(
+                "Sparse images are not accepted for an ADB partition write: the final size cannot be " +
+                "verified byte-for-byte. Use a raw image or the EDL full-flash flow.");
         var sourceSize = new FileInfo(source).Length;
+        if (sourceSize == 0)
+            throw new InvalidDataException("The partition image is empty.");
         var partitionSize = await GetPartitionSizeAsync(serial, path, ct);
-        if (partitionSize is > 0 && sourceSize > partitionSize)
+        if (partitionSize is not > 0)
+            throw new InvalidOperationException(
+                $"The size of {partition} could not be read. Refusing an unverifiable raw write.");
+        if (sourceSize > partitionSize)
             throw new InvalidOperationException(
                 $"Image is larger than partition {partition} ({sourceSize} > {partitionSize} bytes).");
 
         var backupFolder = Path.Combine(_paths.BackupRoot, "adb_partitions");
         Directory.CreateDirectory(backupFolder);
+        var safeName = string.Concat(partition.Select(c =>
+            Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
         var backup = Path.Combine(backupFolder,
-            $"{partition}_{DateTime.Now:yyyyMMdd_HHmmss}.img");
+            $"{safeName}_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}.img");
         _log.Info("adb", $"Backing up {partition} -> {backup}");
         await ReadPartitionToFileAsync(serial, partition, backup, ct);
+        var backupInfo = new FileInfo(backup);
+        if (!backupInfo.Exists || backupInfo.Length != partitionSize)
+            throw new InvalidDataException(
+                $"Backup of {partition} is {backupInfo.Length} bytes, expected {partitionSize}. " +
+                "Nothing was written to the phone.");
+        var backupHash = await ComputeFileHashAsync(backup, ct);
+        await File.WriteAllTextAsync(backup + ".sha256", backupHash + Environment.NewLine, ct);
+        var sourceHash = await ComputeFileHashAsync(source, ct);
 
         var remote = "/data/local/tmp/zte_write.img";
         _log.Info("adb", $"Writing {source} to {path}");
@@ -169,6 +211,44 @@ public sealed class AdbService
         {
             await ShellAsync(serial, $"rm -f {remote}", ct, TimeSpan.FromSeconds(15), mirror: false);
         }
+
+        var verify = Path.Combine(backupFolder,
+            $"{safeName}_verify_{Guid.NewGuid():N}.img");
+        try
+        {
+            await ReadPartitionToFileAsync(serial, partition, verify, ct);
+            var verifyHash = await ComputeFileHashAsync(verify, ct, sourceSize);
+            if (!verifyHash.Equals(sourceHash, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException(
+                    $"Readback of {partition} does not match the written image. " +
+                    $"The original is saved at {backup}.");
+        }
+        finally
+        {
+            try { if (File.Exists(verify)) File.Delete(verify); } catch { }
+        }
+    }
+
+    private static async Task<string> ComputeFileHashAsync(string file, CancellationToken ct,
+        long? length = null)
+    {
+        await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read,
+            FileShare.Read, 1024 * 1024, useAsync: true);
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        var buffer = new byte[1024 * 1024];
+        long remaining = length ?? stream.Length;
+        while (remaining > 0)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(0,
+                (int)Math.Min(buffer.Length, remaining)), ct);
+            if (read == 0) break;
+            sha.TransformBlock(buffer, 0, read, null, 0);
+            remaining -= read;
+        }
+        sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+        if (remaining != 0)
+            throw new InvalidDataException($"Unexpected end of file while hashing {file}.");
+        return Convert.ToHexString(sha.Hash!);
     }
 
     private async Task<long?> GetPartitionSizeAsync(string serial, string devicePath, CancellationToken ct)

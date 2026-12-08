@@ -96,6 +96,9 @@ public sealed class DeviceSnapshot
     public string FastbootUnlocked { get; init; } = "";
     public string FastbootSlot { get; init; } = "";
     public bool IsUserspaceFastboot { get; init; }
+    public int DeviceCount { get; init; } = 1;
+    public string AmbiguousDevices { get; init; } = "";
+    public bool HasMultipleDevices => DeviceCount > 1;
     public IReadOnlyList<PortInfo> Ports { get; init; } = Array.Empty<PortInfo>();
     public PortInfo? EdlPort => Ports.FirstOrDefault(p => p.IsEdl);
     public PortInfo? DiagPort => Ports.FirstOrDefault(p => p.IsDiag);

@@ -3,6 +3,15 @@ using System.Text.RegularExpressions;
 
 namespace ZteToolbox.Services;
 
+public enum SlotSwitchResult
+{
+    Changed,
+    NotSupported,
+    Failed
+}
+
+public sealed record SlotSwitchOutcome(SlotSwitchResult Result, string? Error);
+
 public sealed partial class GptToolService
 {
     private readonly IProcessRunner _process;
@@ -34,26 +43,38 @@ public sealed partial class GptToolService
         return slot is "a" or "b" ? slot : null;
     }
 
-    public async Task SwitchSlotAsync(string gptFile, string targetSlot, CancellationToken ct = default)
+    public async Task<SlotSwitchOutcome> SwitchSlotAsync(string gptFile, string targetSlot,
+        CancellationToken ct = default)
     {
         if (targetSlot is not ("a" or "b")) throw new ArgumentException("Slot must be a or b.", nameof(targetSlot));
         var outputFile = gptFile + ".slot-new";
-        try { if (File.Exists(outputFile)) File.Delete(outputFile); } catch { }
-        var result = await _process.RunAsync(_paths.Tool("gpttool.exe"),
-            ["-p", gptFile, "-f", "switchslot:" + targetSlot, "-o", outputFile],
-            Path.GetDirectoryName(gptFile), "gpttool", TimeSpan.FromMinutes(2), ct);
-        if (!result.Success || !File.Exists(outputFile))
+        try
         {
-            if (result.Combined.Contains("not supported", StringComparison.OrdinalIgnoreCase))
+            if (File.Exists(outputFile)) File.Delete(outputFile);
+            var result = await _process.RunAsync(_paths.Tool("gpttool.exe"),
+                ["-p", gptFile, "-f", "switchslot:" + targetSlot, "-o", outputFile],
+                Path.GetDirectoryName(gptFile), "gpttool", TimeSpan.FromMinutes(2), ct);
+            if (!result.Success || !File.Exists(outputFile))
             {
-                _log.Info("gpttool", "This LUN has no A/B slots; leaving its GPT unchanged.");
-                return;
+                if (result.Combined.Contains("not supported", StringComparison.OrdinalIgnoreCase))
+                {
+                    _log.Info("gpttool", "This LUN has no A/B slots; leaving its GPT unchanged.");
+                    return new SlotSwitchOutcome(SlotSwitchResult.NotSupported, result.Combined);
+                }
+                return new SlotSwitchOutcome(SlotSwitchResult.Failed, result.Combined);
             }
-            throw new InvalidOperationException("gpttool switchslot failed.\n" + result.Combined);
+            File.Copy(outputFile, gptFile, overwrite: true);
+            _log.Info("gpttool", $"Switched active slot metadata to {targetSlot} in {Path.GetFileName(gptFile)}.");
+            return new SlotSwitchOutcome(SlotSwitchResult.Changed, null);
         }
-        File.Copy(outputFile, gptFile, overwrite: true);
-        File.Delete(outputFile);
-        _log.Info("gpttool", $"Switched active slot metadata to {targetSlot} in {Path.GetFileName(gptFile)}.");
+        catch (Exception ex)
+        {
+            return new SlotSwitchOutcome(SlotSwitchResult.Failed, ex.Message);
+        }
+        finally
+        {
+            try { if (File.Exists(outputFile)) File.Delete(outputFile); } catch { }
+        }
     }
 
     public async Task RemovePartitionAsync(string gptFile, string partitionName, CancellationToken ct = default)

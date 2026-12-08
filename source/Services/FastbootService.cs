@@ -53,18 +53,39 @@ public sealed class FastbootService
         return "";
     }
 
+    public async Task FetchAsync(string serial, string partition, string outputFile,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(partition)) throw new ArgumentException("Partition is required.", nameof(partition));
+        var folder = Path.GetDirectoryName(Path.GetFullPath(outputFile));
+        if (string.IsNullOrWhiteSpace(folder)) throw new ArgumentException("Output folder is required.", nameof(outputFile));
+        Directory.CreateDirectory(folder);
+        var temp = Path.Combine(folder,
+            Path.GetFileNameWithoutExtension(outputFile) + ".tmp-" + Guid.NewGuid().ToString("N") + ".bin");
+        try
+        {
+            var result = await RunAsync(serial, ["fetch", partition, temp],
+                timeout: TimeSpan.FromMinutes(10), ct: ct);
+            if (!result.Success)
+                throw new InvalidOperationException(
+                    $"fastboot fetch {partition} failed. This device or bootloader cannot provide a " +
+                    "verifiable partition backup; use the EDL or ADB method instead.\n" + result.Combined);
+            if (!File.Exists(temp) || new FileInfo(temp).Length == 0)
+                throw new InvalidDataException(
+                    $"fastboot reported success but returned no data for {partition}.");
+            File.Move(temp, outputFile, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+        }
+    }
+
     public async Task FlashAsync(string serial, string partition, string image, CancellationToken ct = default)
     {
         if (!File.Exists(image)) throw new FileNotFoundException("Image not found", image);
         var result = await RunAsync(serial, ["flash", partition, image], timeout: TimeSpan.FromMinutes(30), ct: ct);
         if (!result.Success) throw new InvalidOperationException($"fastboot flash {partition} failed: " + result.Combined);
-    }
-
-    public async Task FlashAllAsync(string serial, string folder, CancellationToken ct = default)
-    {
-        var result = await RunAsync(serial, ["flashall", "--skip-reboot"], workingDirectory: folder,
-            source: "fastboot", timeout: TimeSpan.FromMinutes(60), ct: ct);
-        if (!result.Success) throw new InvalidOperationException("fastboot flashall failed: " + result.Combined);
     }
 
     private Task<ProcessResult> RunAsync(string serial, IEnumerable<string> args, string? workingDirectory,
@@ -99,28 +120,6 @@ public sealed class FastbootService
         var result = await RunAsync(serial, ["flashing", "lock"], timeout: TimeSpan.FromMinutes(5), ct: ct);
         _log.Info("fastboot", result.Combined);
         if (!result.Success) throw new InvalidOperationException("fastboot flashing lock failed: " + result.Combined);
-    }
-
-    public async Task OemUnlockAsync(string serial, CancellationToken ct = default)
-    {
-        var result = await RunAsync(serial, ["oem", "unlock"], timeout: TimeSpan.FromMinutes(5), ct: ct);
-        _log.Info("fastboot", result.Combined);
-        if (!result.Success) throw new InvalidOperationException("fastboot oem unlock failed: " + result.Combined);
-    }
-
-    public async Task OemLockAsync(string serial, CancellationToken ct = default)
-    {
-        var result = await RunAsync(serial, ["oem", "lock"], timeout: TimeSpan.FromMinutes(5), ct: ct);
-        _log.Info("fastboot", result.Combined);
-        if (!result.Success) throw new InvalidOperationException("fastboot oem lock failed: " + result.Combined);
-    }
-
-    public async Task NubiaUnlockAsync(string serial, string product, CancellationToken ct = default)
-    {
-        var result = await RunAsync(serial, ["oem", "nubia_unlock", "NUBIA_" + product],
-            timeout: TimeSpan.FromMinutes(2), ct: ct);
-        _log.Info("fastboot", result.Combined);
-        if (!result.Success) throw new InvalidOperationException("fastboot oem nubia_unlock failed: " + result.Combined);
     }
 
     public async Task SetActiveAsync(string serial, string slot, CancellationToken ct = default)

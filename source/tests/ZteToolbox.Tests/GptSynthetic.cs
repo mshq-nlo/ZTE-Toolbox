@@ -89,14 +89,16 @@ public static class GptSynthetic
     {
         var entriesOffset = 2 * sectorSize;
         var entriesLength = EntryCount * EntrySize;
-        Buffer.BlockCopy(data, entriesOffset, data,
-            (int)BackupEntriesLba * sectorSize, entriesLength);
+        var backupEntriesOffset = (int)BackupEntriesLba * sectorSize;
+        if (backupEntriesOffset + entriesLength <= data.Length)
+            Buffer.BlockCopy(data, entriesOffset, data, backupEntriesOffset, entriesLength);
 
         var entriesCrc = Crc32(data.AsSpan(entriesOffset, entriesLength));
         WriteHeader(data, sectorSize, currentLba: 1, alternateLba: BackupHeaderLba,
             entryLba: 2, entriesCrc);
-        WriteHeader(data, (int)BackupHeaderLba * sectorSize, currentLba: BackupHeaderLba,
-            alternateLba: 1, entryLba: BackupEntriesLba, entriesCrc);
+        if ((int)BackupHeaderLba * sectorSize + 92 <= data.Length)
+            WriteHeader(data, (int)BackupHeaderLba * sectorSize, currentLba: BackupHeaderLba,
+                alternateLba: 1, entryLba: BackupEntriesLba, entriesCrc);
     }
 
     private static void WriteEntry(Span<byte> entry, int index, string name, ulong first, ulong last)

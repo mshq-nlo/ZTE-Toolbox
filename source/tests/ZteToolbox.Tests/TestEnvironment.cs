@@ -57,6 +57,13 @@ public sealed class TestEnvironment : IDisposable
                ?? throw new InvalidOperationException("NX769J is missing from the test dev.csv.");
     }
 
+    public ToolboxModel LoadModel(string product)
+    {
+        var database = new ModelDatabase(Paths, Log);
+        return database.Find(product)
+               ?? throw new InvalidOperationException(product + " is missing from the test dev.csv.");
+    }
+
     public void Dispose()
     {
         try

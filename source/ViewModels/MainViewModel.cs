@@ -24,6 +24,8 @@ public sealed class MainViewModel : ObservableObject
     private bool _progressIndeterminate;
     private double _progressPercent;
     private CancellationTokenSource? _operationCts;
+    private readonly CancellationTokenSource _recoveryCts = new();
+    private readonly HashSet<string> _confirmedEdlProducts = new(StringComparer.OrdinalIgnoreCase);
     private string _selectedLanguage = "zh-CN";
     private string _slot = "";
     private string _targetSlot = "a";
@@ -844,19 +846,45 @@ public sealed class MainViewModel : ObservableObject
             "No diagnostic (Diag) port found. Enable USB debugging, then use 'Enable Diag mode' or dial *#*#2846579#*#* and select the diagnostic USB mode."));
     }
 
-    private async Task<string> RequireFastbootAsync(CancellationToken ct)
+    private async Task<string> RequireFastbootAsync(CancellationToken ct, bool bootloaderOnly = false)
     {
+        var modes = bootloaderOnly
+            ? new HashSet<DeviceMode> { DeviceMode.Fastboot }
+            : new HashSet<DeviceMode> { DeviceMode.Fastboot, DeviceMode.Fastbootd };
         var snapshot = await _s.Detector.DetectAsync(ct);
         Device = snapshot;
-        if (snapshot.IsFastboot) return snapshot.Serial;
-        if (snapshot.IsAdb)
+        if (snapshot.HasMultipleDevices)
+            throw new InvalidOperationException(
+                "More than one Android device is connected. Disconnect all but the target phone " +
+                "and scan again. Refusing to guess which device to modify.\n\nDetected: "
+                + snapshot.AmbiguousDevices);
+        if (snapshot.IsFastboot && (!bootloaderOnly || snapshot.Mode == DeviceMode.Fastboot))
+            return snapshot.Serial;
+
+        if (snapshot.IsFastboot && bootloaderOnly)
+        {
+            // fastbootd is userspace fastboot; it cannot run "flashing unlock/lock".
+            SetStatus(L("status.rebootingBootloader", "Rebooting from fastbootd to the bootloader..."));
+            await _s.Fastboot.RebootBootloaderAsync(snapshot.Serial, ct);
+        }
+        else if (snapshot.IsAdb)
         {
             await _s.Adb.RebootAsync(snapshot.Serial, "bootloader", ct);
+        }
+        else
+        {
+            if (!Confirm(L("prompt.fastboot.title", "Fastboot required"),
+                    L("prompt.fastboot.text",
+                        "Put the phone into bootloader (fastboot) mode, connect USB, and click Yes to scan again.")))
+                throw new OperationCanceledException();
+        }
+
+        if (snapshot.IsFastboot || snapshot.IsAdb)
+        {
             try
             {
                 var fs = await _s.Detector.WaitForModeAsync(
-                    new HashSet<DeviceMode> { DeviceMode.Fastboot, DeviceMode.Fastbootd },
-                    TimeSpan.FromSeconds(60), ct, SetStatus);
+                    modes, TimeSpan.FromSeconds(60), ct, SetStatus);
                 Device = fs;
                 return fs.Serial;
             }
@@ -872,10 +900,39 @@ public sealed class MainViewModel : ObservableObject
             throw new OperationCanceledException();
 
         var result = await _s.Detector.WaitForModeAsync(
-            new HashSet<DeviceMode> { DeviceMode.Fastboot, DeviceMode.Fastbootd },
-            TimeSpan.FromMinutes(2), ct, SetStatus);
+            modes, TimeSpan.FromMinutes(2), ct, SetStatus);
         Device = result;
         return result.Serial;
+    }
+
+    private async Task RequireFastbootUnlockedAsync(string serial, CancellationToken ct)
+    {
+        var state = (await _s.Fastboot.GetVarAsync(serial, "unlocked", ct)).Trim();
+        if (!state.Equals("yes", StringComparison.OrdinalIgnoreCase)
+            && !state.Equals("true", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "fastboot reports that the bootloader is locked. Unlocking erases all data. " +
+                "A patched boot image will not start on a locked bootloader. Refusing to flash it.");
+    }
+
+    private async Task RequireFastbootProductAsync(string serial, ToolboxModel model,
+        CancellationToken ct)
+    {
+        if (!model.Product.StartsWith("NX", StringComparison.OrdinalIgnoreCase)
+            && !model.Product.StartsWith("PQ", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"The selected model product '{model.Product}' is not a fastboot product. " +
+                "Refusing to run a bootloader lock/unlock command.");
+        var product = (await _s.Fastboot.GetVarAsync(serial, "product", ct)).Trim();
+        if (string.IsNullOrWhiteSpace(product))
+            throw new InvalidOperationException(
+                "fastboot did not report a product name. Refusing to run a bootloader lock/unlock command.");
+        var detected = _s.Models.Find(product);
+        if (detected is null
+            || !detected.Product.Equals(model.Product, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"fastboot reports product '{product}', but '{model.Product}' is selected. " +
+                "Refusing to run a bootloader lock/unlock command.");
     }
 
     private async Task<int> EnterEdlAsync(ToolboxModel model, CancellationToken ct)
@@ -990,6 +1047,27 @@ public sealed class MainViewModel : ObservableObject
     private async Task<EdlSession> OpenEdlSessionAsync(ToolboxModel model, CancellationToken ct)
     {
         var port = await EnterEdlAsync(model, ct);
+        if (!_confirmedEdlProducts.Contains(model.Product))
+        {
+            var owner = Application.Current?.MainWindow;
+            var confirmed = LockConfirmDialog.Show(owner,
+                L("edl.confirmTargetTitle", "Confirm the EDL target"),
+                _s.Localization.Format("edl.confirmTargetText",
+                    "EDL (9008) cannot report the phone product code. The programmer and partition " +
+                    "layout are selected from the model you chose in the app.\n\n" +
+                    "Selected model: {0} ({1})\n\n" +
+                    "Physically check the phone and its box before continuing. A wrong model can " +
+                    "hard-brick the device. Nothing has been written to the phone yet.",
+                    model.ShortName, model.Product),
+                L("edl.confirmTargetCheck",
+                    "I physically verified that the connected phone is this exact model."),
+                L("edl.confirmTargetInput", "Type the product code to confirm:"),
+                L("edl.confirmTargetButton", "Continue to EDL"),
+                L("common.cancel", "Cancel"),
+                model.Product);
+            if (!confirmed) throw new OperationCanceledException();
+            _confirmedEdlProducts.Add(model.Product);
+        }
         SetStatus(L("status.sendingProgrammer", "Sending the EDL programmer..."));
         var session = await _s.Operations.OpenSessionAsync(model, port, SelectedMemory, ct);
         SetStatus(L("status.edlReady", "EDL is ready. Storage: ") + session.Memory.ToUpperInvariant());
@@ -1023,7 +1101,8 @@ public sealed class MainViewModel : ObservableObject
 
         if (model.BlPlan.Equals("direct", StringComparison.OrdinalIgnoreCase))
         {
-            var fastbootSerial = await RequireFastbootAsync(ct);
+            var fastbootSerial = await RequireFastbootAsync(ct, bootloaderOnly: true);
+            await RequireFastbootProductAsync(fastbootSerial, model, ct);
             SetStatus(L("status.fastbootUnlock", "Running fastboot flashing unlock..."));
             await _s.Fastboot.UnlockAsync(fastbootSerial, ct);
             MessageBox.Show(L("unlock.deviceConfirm",
@@ -1032,15 +1111,12 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        var slot = Device.Slot;
-        if (slot is not ("a" or "b")) slot = Device.FastbootSlot;
-        if (slot is not ("a" or "b")) slot = Slot;
-
+        var slot = "";
         UnlockBackupManifest? manifest = null;
         try
         {
             var session = await OpenEdlSessionAsync(model, ct);
-            if (model.IsAB && slot is not ("a" or "b"))
+            if (model.IsAB)
             {
                 SetStatus(L("unlock.readingSlot", "Reading the active slot from the GPT..."));
                 slot = await _s.Operations.GetCurrentSlotEdlAsync(session, ct) ?? "";
@@ -1076,7 +1152,8 @@ public sealed class MainViewModel : ObservableObject
             {
                 // flashabl / avb: boot to fastboot, run the unlock command, then restore.
                 await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
-                var serial = await RequireFastbootAsync(ct);
+                var serial = await RequireFastbootAsync(ct, bootloaderOnly: true);
+                await RequireFastbootProductAsync(serial, model, ct);
                 var unlocked = await _s.Fastboot.GetVarAsync(serial, "unlocked", ct);
                 var ranUnlock = false;
                 if (unlocked.Equals("yes", StringComparison.OrdinalIgnoreCase))
@@ -1096,6 +1173,20 @@ public sealed class MainViewModel : ObservableObject
                         L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
 
+                var confirmed = await _s.Fastboot.GetVarAsync(serial, "unlocked", ct);
+                if (confirmed.Equals("yes", StringComparison.OrdinalIgnoreCase))
+                {
+                    manifest.BootloaderUnlockConfirmed = true;
+                    manifest.LastStep = "bootloader-confirmed";
+                    ToolboxOperations.SaveUnlockManifest(manifest.BackupFolder, manifest);
+                }
+                else if (ranUnlock)
+                {
+                    throw new InvalidOperationException(
+                        "Fastboot did not report the bootloader as unlocked after the unlock command. " +
+                        "The original partitions were not restored automatically because the unlock is unconfirmed.");
+                }
+
                 if (ranUnlock && model.BlPlanFrp.Equals("y", StringComparison.OrdinalIgnoreCase))
                     ConfirmWipeAfterPhoneUnlock(manifest);
             }
@@ -1107,7 +1198,10 @@ public sealed class MainViewModel : ObservableObject
         catch (Exception ex) when (manifest is not null)
         {
             _s.Log.Error("unlock", "Unlock failed after the first write. Forcing recovery. " + ex);
-            await ForceRestoreAfterUnlockFailureAsync(manifest, ct);
+            manifest.RecoveryRequired = true;
+            manifest.LastStep = "recovery-required";
+            ToolboxOperations.SaveUnlockManifest(manifest.BackupFolder, manifest);
+            await ForceRestoreAfterUnlockFailureAsync(manifest);
             return;
         }
 
@@ -1115,7 +1209,7 @@ public sealed class MainViewModel : ObservableObject
         if (model.BlPlan.Equals("efisp", StringComparison.OrdinalIgnoreCase)
             || model.BlPlan.Equals("flashabl", StringComparison.OrdinalIgnoreCase)
             || model.BlPlan.Equals("avb", StringComparison.OrdinalIgnoreCase))
-            await RestoreAfterUnlockAsync(manifest, ct);
+            await RestoreAfterUnlockAsync(manifest);
     }
 
     private async Task RunBootloaderLockAsync(ToolboxModel model, CancellationToken ct)
@@ -1149,7 +1243,8 @@ public sealed class MainViewModel : ObservableObject
 
         // Locking never uses the EDL unlock exploit path. A fastboot lock leaves every
         // partition untouched and is the only safe operation the native toolbox can offer.
-        var lockSerial = await RequireFastbootAsync(ct);
+        var lockSerial = await RequireFastbootAsync(ct, bootloaderOnly: true);
+        await RequireFastbootProductAsync(lockSerial, model, ct);
         SetStatus(L("status.fastbootLock", "Running fastboot flashing lock..."));
         await _s.Fastboot.LockAsync(lockSerial, ct);
         MessageBox.Show(L("unlock.lockDeviceConfirm",
@@ -1213,8 +1308,11 @@ public sealed class MainViewModel : ObservableObject
         return model;
     }
 
-    private async Task RestoreAfterUnlockAsync(UnlockBackupManifest manifest, CancellationToken ct)
+    private async Task RestoreAfterUnlockAsync(UnlockBackupManifest manifest)
     {
+        // Recovery is deliberately independent from the operation token: pressing
+        // Cancel during the unlock must not abort the restore that makes the phone bootable.
+        var ct = _recoveryCts.Token;
         MessageBox.Show(
             L("unlock.restorePrompt",
                 "The bootloader operation is complete. Put the phone into EDL (9008) mode so the original partitions can be restored.\n\nKeep USB connected and do not boot the phone before the restore finishes."),
@@ -1224,14 +1322,14 @@ public sealed class MainViewModel : ObservableObject
         var model = ResolveManifestModel(manifest);
         var session = await OpenEdlSessionAsync(model, ct);
         SetStatus(L("unlock.restoring", "Restoring original partitions..."));
-        await _s.Operations.RestoreUnlockBackupAsync(session, manifest.BackupFolder, manifest, ct);
+        await _s.Operations.RestoreUnlockBackupAsync(session, manifest.BackupFolder, manifest, model, ct);
         MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
             L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
-    private async Task ForceRestoreAfterUnlockFailureAsync(UnlockBackupManifest manifest,
-        CancellationToken ct)
+    private async Task ForceRestoreAfterUnlockFailureAsync(UnlockBackupManifest manifest)
     {
+        var ct = _recoveryCts.Token;
         var choice = MessageBox.Show(
             _s.Localization.Format("unlock.recoveryText",
                 "The phone is in an intermediate state. Put it into EDL (9008) mode now, connect USB, and press OK to restore the original partitions.\n\nBackup: {0}\n\nPress Cancel only if you will restore manually. Do not boot the phone.",
@@ -1253,7 +1351,7 @@ public sealed class MainViewModel : ObservableObject
         var model = ResolveManifestModel(manifest);
         var session = await OpenEdlSessionAsync(model, ct);
         SetStatus(L("unlock.restoring", "Restoring original partitions..."));
-        await _s.Operations.RestoreUnlockBackupAsync(session, manifest.BackupFolder, manifest, ct);
+        await _s.Operations.RestoreUnlockBackupAsync(session, manifest.BackupFolder, manifest, model, ct);
         MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
             L("op.unlock", "Unlock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
     }
@@ -1308,11 +1406,13 @@ public sealed class MainViewModel : ObservableObject
             MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes);
         if (restore != MessageBoxResult.Yes) return;
 
-        await ExecuteAsync(L("unlock.recoveryTitle", "Restore original partitions"), async token =>
+        await ExecuteAsync(L("unlock.recoveryTitle", "Restore original partitions"), async _ =>
         {
+            // This is recovery, not a normal cancellable operation.
+            var token = _recoveryCts.Token;
             var session = await OpenEdlSessionAsync(model, token);
             SetStatus(L("unlock.restoring", "Restoring original partitions..."));
-            await _s.Operations.RestoreUnlockBackupAsync(session, marker.BackupFolder, manifest, token);
+            await _s.Operations.RestoreUnlockBackupAsync(session, marker.BackupFolder, manifest, model, token);
             MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
                 L("unlock.pendingTitle", "Previous unlock not completed"),
                 MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1336,7 +1436,7 @@ public sealed class MainViewModel : ObservableObject
             var model = ResolveManifestModel(manifest);
             var session = await OpenEdlSessionAsync(model, ct);
             SetStatus(L("unlock.restoring", "Restoring original partitions..."));
-            await _s.Operations.RestoreUnlockBackupAsync(session, folder, manifest, ct);
+            await _s.Operations.RestoreUnlockBackupAsync(session, folder, manifest, model, ct);
             MessageBox.Show(L("unlock.restoreDone", "Original partitions were restored. The phone is rebooting."),
                 L("unlock.restoreTitle", "Restore original partitions"), MessageBoxButton.OK, MessageBoxImage.Information);
         });
@@ -1368,6 +1468,38 @@ public sealed class MainViewModel : ObservableObject
         var expectedMemory = SelectedMemory == EdlStorage.Auto ? model.StorageType : SelectedMemory;
         var plan = ToolboxOperations.BuildFlashPlan(folder, expectedMemory, requireAllLuns: true);
         plan.ValidateForMemory(expectedMemory);
+
+        string? archiveSha = null;
+        if (File.Exists(FlashSource))
+        {
+            await using var archive = new FileStream(FlashSource, FileMode.Open, FileAccess.Read,
+                FileShare.Read, 1024 * 1024, useAsync: true);
+            archiveSha = Convert.ToHexString(
+                await System.Security.Cryptography.SHA256.HashDataAsync(archive, ct));
+        }
+
+        SetStatus(L("flash.preflight", "Hashing firmware images before flashing..."));
+        var images = await plan.ComputeImageHashesAsync(ct);
+        var preflightFolder = Path.Combine(_s.Paths.BackupRoot, "flash-preflight");
+        Directory.CreateDirectory(preflightFolder);
+        var reportFile = Path.Combine(preflightFolder,
+            $"preflight_{DateTime.Now:yyyyMMdd_HHmmss}.json");
+        var report = new
+        {
+            FormatVersion = 1,
+            Created = DateTimeOffset.Now,
+            Product = model.Product,
+            Memory = expectedMemory,
+            AbLayout = model.IsAB,
+            Package = FlashSource,
+            ArchiveSha256 = archiveSha,
+            Images = images
+        };
+        await File.WriteAllTextAsync(reportFile,
+            System.Text.Json.JsonSerializer.Serialize(report,
+                new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), ct);
+        _s.Log.Info("flash",
+            $"Preflight: {images.Count} image(s) hashed for {model.Product}; report {reportFile}");
 
         var session = await OpenEdlSessionAsync(model, ct);
         await _s.Operations.FlashXmlFolderAsync(session, plan, model.IsAB, ct, CreateProgress());
@@ -1410,10 +1542,10 @@ public sealed class MainViewModel : ObservableObject
             var session = await OpenEdlSessionAsync(model, ct);
             if (ToolboxOperations.LoadUnlockManifest(folder) is { } unlock)
             {
-                await _s.Operations.RestoreUnlockBackupAsync(session, folder, unlock, ct);
+                await _s.Operations.RestoreUnlockBackupAsync(session, folder, unlock, model, ct);
                 return;
             }
-            await _s.Operations.RestoreAllAsync(session, folder, model.IsAB, CreateProgress(), ct);
+            await _s.Operations.RestoreAllAsync(session, folder, model, model.IsAB, CreateProgress(), ct);
             await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
         });
     }
@@ -1492,8 +1624,9 @@ public sealed class MainViewModel : ObservableObject
         {
             var model = RequireModel();
             var session = await OpenEdlSessionAsync(model, ct);
-            await _s.Operations.WritePartitionAsync(session, part, file, ct);
-            PartitionStatus = L("partition.writeDone", "Written: ") + part.Name;
+            var current = await _s.Operations.ResolveCurrentPartitionAsync(session, part, ct);
+            await _s.Operations.WriteUserPartitionAsync(session, model, current, file, ct);
+            PartitionStatus = L("partition.writeDone", "Written: ") + current.Name;
             MessageBox.Show(L("partition.rebootHint", "Partition written. Reboot the phone to apply the change."),
                 L("op.writePartition", "Write partition"), MessageBoxButton.OK, MessageBoxImage.Information);
         });
@@ -1710,8 +1843,8 @@ public sealed class MainViewModel : ObservableObject
             var model = RequireModel();
             if (!File.Exists(PatchedBootPath))
                 throw new InvalidOperationException(L("root.needPatched", "Patch a boot image first."));
-            var slot = await ResolveBootSlotAsync(model, ct);
-            var partition = model.BootPartition + (model.IsAB ? "_" + slot : "");
+            var slot = method == "edl" ? "" : await ResolveBootSlotAsync(model, ct);
+            var partition = model.BootPartition + (model.IsAB && slot.Length > 0 ? "_" + slot : "");
             if (!Confirm(L("root.flashConfirmTitle", "Flash patched boot"),
                     _s.Localization.Format("root.flashConfirm",
                         "Flash {0} to the {1} partition?\n\nA wrong boot image can prevent the phone from booting. The original image should be backed up.",
@@ -1722,20 +1855,70 @@ public sealed class MainViewModel : ObservableObject
             {
                 case "fastboot":
                 {
-                    var serial = await RequireFastbootAsync(ct);
+                    var serial = await RequireFastbootAsync(ct, bootloaderOnly: true);
+                    await RequireFastbootProductAsync(serial, model, ct);
+                    await RequireFastbootUnlockedAsync(serial, ct);
+                    var backupFolder = Directory.Exists(BackupFolder)
+                        ? Path.Combine(BackupFolder, "boot-backups")
+                        : Path.Combine(_s.Paths.BackupRoot, "boot-backups");
+                    Directory.CreateDirectory(backupFolder);
+                    var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                    var backup = Path.Combine(backupFolder, $"{partition}_{stamp}.img");
+                    SetStatus(L("root.backupBoot", "Backing up the current boot image..."));
+                    await _s.Fastboot.FetchAsync(serial, partition, backup, ct);
+                    var backupBytes = await File.ReadAllBytesAsync(backup, ct);
+                    var backupHash = Convert.ToHexString(
+                        System.Security.Cryptography.SHA256.HashData(backupBytes));
+                    await File.WriteAllTextAsync(backup + ".sha256", backupHash + Environment.NewLine, ct);
+                    _s.Log.Info("root", "Boot backup: " + backup);
+
                     await _s.Fastboot.FlashAsync(serial, partition, PatchedBootPath, ct);
+                    var verify = Path.Combine(backupFolder,
+                        $"{partition}_verify_{Guid.NewGuid():N}.img");
+                    try
+                    {
+                        await _s.Fastboot.FetchAsync(serial, partition, verify, ct);
+                        var verifyBytes = await File.ReadAllBytesAsync(verify, ct);
+                        var verifyHash = Convert.ToHexString(
+                            System.Security.Cryptography.SHA256.HashData(verifyBytes));
+                        var imageHash = Convert.ToHexString(
+                            System.Security.Cryptography.SHA256.HashData(
+                                await File.ReadAllBytesAsync(PatchedBootPath, ct)));
+                        if (!verifyHash.Equals(imageHash, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException(
+                                "The boot partition readback does not match the patched image. " +
+                                "The original is backed up at " + backup);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(verify)) File.Delete(verify); } catch { }
+                    }
                     break;
                 }
                 case "adb":
                 {
                     if (!Device.IsAdb)
                         throw new InvalidOperationException(L("root.needAdb", "Connect the phone in Android with USB debugging enabled."));
+                    var locked = (await _s.Adb.GetPropAsync(Device.Serial, "ro.boot.flash.locked", ct)).Trim();
+                    if (locked == "1")
+                        throw new InvalidOperationException(
+                            "ADB reports that the bootloader is locked. Unlocking erases all data. " +
+                            "A patched boot image will not start on a locked bootloader. Refusing to flash it.");
+                    if (locked != "0" && Device.BootloaderUnlocked != true)
+                        throw new InvalidOperationException(
+                            "The bootloader lock state could not be verified over ADB. Refusing to flash a patched boot image. " +
+                            "Use fastboot or EDL after confirming the bootloader is unlocked.");
                     await _s.Adb.WritePartitionFromFileAsync(Device.Serial, partition, PatchedBootPath, ct);
                     break;
                 }
                 default:
                 {
+                    if (Device.BootloaderUnlocked is false)
+                        throw new InvalidOperationException(
+                            "The connected device reports a locked bootloader. A patched boot image will not start. " +
+                            "Unlock the bootloader first; EDL flashing does not make a locked bootloader accept a patched image.");
                     var session = await OpenEdlSessionAsync(model, ct);
+                    slot = await ResolveBootSlotAsync(model, ct, session);
                     await _s.Operations.FlashBootAsync(session, model, PatchedBootPath, slot, ct);
                     await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
                     break;
@@ -1749,12 +1932,6 @@ public sealed class MainViewModel : ObservableObject
         EdlSession? edlSession = null)
     {
         if (!model.IsAB) return "";
-        var known = !string.IsNullOrWhiteSpace(Device.Slot) ? Device.Slot : Slot;
-        if (known is "a" or "b")
-        {
-            Slot = known;
-            return known;
-        }
         if (Device.IsAdb)
         {
             var fromAdb = await _s.Adb.GetSlotAsync(Device.Serial, ct);
@@ -1764,10 +1941,14 @@ public sealed class MainViewModel : ObservableObject
                 return fromAdb;
             }
         }
-        if (Device.FastbootSlot is "a" or "b")
+        if (Device.IsFastboot)
         {
-            Slot = Device.FastbootSlot;
-            return Device.FastbootSlot;
+            var current = await _s.Fastboot.GetVarAsync(Device.Serial, "current-slot", ct);
+            if (current is "a" or "b")
+            {
+                Slot = current;
+                return current;
+            }
         }
         if (edlSession is not null)
         {
@@ -1779,7 +1960,7 @@ public sealed class MainViewModel : ObservableObject
             }
         }
         throw new InvalidOperationException(L("unlock.slotUnknown",
-            "Could not determine the active slot. Refusing to write a boot/recovery partition."));
+            "Could not determine the active slot from a live device. Refusing to write a boot/recovery partition."));
     }
 
     public Task InstallMagiskApkAsync() => ExecuteAsync(L("op.installMagisk", "Install Magisk APK"), async ct =>
@@ -1834,7 +2015,13 @@ public sealed class MainViewModel : ObservableObject
         Device = snapshot;
         if (snapshot.IsFastboot)
         {
+            var model = RequireModel();
+            await RequireFastbootProductAsync(snapshot.Serial, model, ct);
             await _s.Fastboot.SetActiveAsync(snapshot.Serial, target, ct);
+            var current = await _s.Fastboot.GetVarAsync(snapshot.Serial, "current-slot", ct);
+            if (current is not ("a" or "b") || !current.Equals(target, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    $"Fastboot reported active slot '{current}' instead of '{target}'.");
         }
         else if (snapshot.IsAdb)
         {
@@ -1856,7 +2043,10 @@ public sealed class MainViewModel : ObservableObject
         {
             var model = RequireModel();
             var session = await OpenEdlSessionAsync(model, ct);
-            await _s.Operations.SetSlotEdlAsync(session, target, ct);
+            if (!model.IsAB)
+                throw new InvalidOperationException(L("slot.notAb",
+                    "This model is not A/B. The active slot cannot be changed."));
+            await _s.Operations.SetSlotEdlAsync(session, model, target, ct);
             await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
         }
         else
@@ -1933,6 +2123,15 @@ public sealed class MainViewModel : ObservableObject
         return ExecuteAsync(L("op.qcnRestore", "QCN restore"), async ct =>
         {
             var port = RequireDiagPort();
+            var rollbackFolder = Directory.Exists(_s.Settings.Current.BackupFolder)
+                ? _s.Settings.Current.BackupFolder
+                : _s.Paths.BackupRoot;
+            Directory.CreateDirectory(rollbackFolder);
+            var rollback = Path.Combine(rollbackFolder,
+                $"qcn_rollback_{DateTime.Now:yyyyMMdd_HHmmss}.qcn");
+            SetStatus(L("qcn.backupBeforeRestore", "Saving the current QCN before restore..."));
+            await _s.Qcn.BackupAsync(port, rollback, ct);
+            _s.Log.Info("qcn", "Pre-restore QCN backup: " + rollback);
             await _s.Qcn.RestoreAsync(port, file, ct);
         });
     }
@@ -1990,7 +2189,7 @@ public sealed class MainViewModel : ObservableObject
                     var tables = await _s.Operations.ReadPartitionMapAsync(session, ct);
                     var misc = ToolboxOperations.FindPartition(tables, "misc")
                                ?? throw new InvalidOperationException("misc partition not found.");
-                    await _s.Operations.WritePartitionAsync(session, misc, image, ct);
+                    await _s.Operations.WriteUserPartitionAsync(session, model, misc, image, ct);
                     await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
                     return;
                 }
@@ -2096,7 +2295,7 @@ public sealed class MainViewModel : ObservableObject
                 destructive: true))
             return;
         var session = await OpenEdlSessionAsync(model, ct);
-        await _s.Operations.ApplyWipeDataFlagAsync(session, ct);
+        await _s.Operations.ApplyWipeDataFlagAsync(session, model, ct);
         await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
     });
 
@@ -2118,9 +2317,16 @@ public sealed class MainViewModel : ObservableObject
 
     public Task InstallDriverAsync() => ExecuteAsync(L("op.installDriver", "Install QDLoader driver"), async ct =>
     {
+        var certificate = _s.Drivers.TryReadCertificateInfo();
+        var details = certificate is null ? "" : "\n\n" + _s.Localization.Format(
+            "driver.certificateDetails",
+            "Subject: {0}\nIssuer: {1}\nThumbprint: {2}\nSHA-256: {3}\nValid until: {4}\n\n" +
+            "Stores: LocalMachine\\Root and LocalMachine\\TrustedPublisher.",
+            certificate.Subject, certificate.Issuer, certificate.Thumbprint,
+            certificate.Sha256, certificate.NotAfter.ToString("yyyy-MM-dd"));
         if (!Confirm(L("driver.confirmTitle", "Install Qualcomm QDLoader driver"),
                 L("driver.confirmText",
-                    "The included driver is test-signed. Windows may require test signing to be enabled and Secure Boot to be disabled.\n\nThe test certificate will be added to the trusted root and trusted publisher stores, and the driver will be installed with pnputil.\n\nContinue?"),
+                    "The included driver is test-signed. Windows may require test signing to be enabled and Secure Boot to be disabled.\n\nThe test certificate will be added to the trusted root and trusted publisher stores, and the driver will be installed with pnputil.\n\nContinue?") + details,
                 destructive: false))
             return;
         var ok = await _s.Drivers.InstallQualcommDriverAsync(ct);
@@ -2132,6 +2338,24 @@ public sealed class MainViewModel : ObservableObject
                 "The driver was installed. Reconnect the phone in EDL mode and check Device Manager."),
             L("op.installDriver", "Install QDLoader driver"), MessageBoxButton.OK, MessageBoxImage.Information);
     });
+
+    public Task RemoveDriverCertificateAsync() => ExecuteAsync(
+        L("driver.removeCertTitle", "Remove test certificate"), async ct =>
+        {
+            if (!Confirm(L("driver.removeCertTitle", "Remove test certificate"),
+                    L("driver.removeCertConfirm",
+                        "Remove the bundled test certificate from LocalMachine\\Root and LocalMachine\\TrustedPublisher?\n\nA driver installed with this certificate may stop loading. Secure Boot and test signing are not changed."),
+                    destructive: false))
+                return;
+            var ok = await _s.Drivers.RemoveCertificateAsync(ct);
+            if (!ok)
+                throw new InvalidOperationException(L("driver.removeCertPartial",
+                    "The certificate could not be removed from every store. Check the log."));
+            MessageBox.Show(L("driver.removeCertDone",
+                    "The certificate was removed from both stores. Secure Boot and test signing were not changed."),
+                L("driver.removeCertTitle", "Remove test certificate"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+        });
 
     public Task SetTestSigningAsync(bool enabled) => ExecuteAsync(
         enabled ? L("op.enableTestSigning", "Enable test signing") : L("op.disableTestSigning", "Disable test signing"),

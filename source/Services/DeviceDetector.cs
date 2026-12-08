@@ -69,6 +69,8 @@ public sealed partial class DeviceDetector
             FastbootUnlocked = snapshot.FastbootUnlocked,
             FastbootSlot = snapshot.FastbootSlot,
             IsUserspaceFastboot = snapshot.IsUserspaceFastboot,
+            DeviceCount = snapshot.DeviceCount,
+            AmbiguousDevices = snapshot.AmbiguousDevices,
             Ports = ports
         };
     }
@@ -79,12 +81,17 @@ public sealed partial class DeviceDetector
             source: "adb", timeout: TimeSpan.FromSeconds(8), cancellationToken: ct, mirrorOutput: false);
         if (!result.Success) return null;
 
-        var line = result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        var lines = result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(l => l.Trim())
-            .FirstOrDefault(l => !l.StartsWith("List of devices", StringComparison.OrdinalIgnoreCase)
-                                 && !l.StartsWith("* daemon", StringComparison.OrdinalIgnoreCase)
-                                 && l.Length > 0);
+            .Where(l => !l.StartsWith("List of devices", StringComparison.OrdinalIgnoreCase)
+                        && !l.StartsWith("* daemon", StringComparison.OrdinalIgnoreCase)
+                        && l.Length > 0)
+            .ToList();
+        var line = lines.FirstOrDefault();
         if (line is null) return null;
+        var ambiguous = lines.Count > 1
+            ? string.Join(", ", lines.Select(l => l.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0]))
+            : "";
 
         var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2) return null;
@@ -147,6 +154,8 @@ public sealed partial class DeviceDetector
             BootloaderUnlocked = boot.Unlocked,
             Root = root,
             Firmware = firmware,
+            DeviceCount = lines.Count,
+            AmbiguousDevices = ambiguous,
             Description = string.Join(" ", parts.Skip(2))
         };
     }
@@ -157,10 +166,15 @@ public sealed partial class DeviceDetector
             source: "fastboot", timeout: TimeSpan.FromSeconds(6), cancellationToken: ct, mirrorOutput: false);
         if (!devices.Success) return null;
 
-        var line = devices.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        var lines = devices.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(l => l.Trim())
-            .FirstOrDefault(l => l.Length > 0 && !l.StartsWith("List of devices", StringComparison.OrdinalIgnoreCase));
+            .Where(l => l.Length > 0 && !l.StartsWith("List of devices", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var line = lines.FirstOrDefault();
         if (line is null) return null;
+        var ambiguous = lines.Count > 1
+            ? string.Join(", ", lines.Select(l => l.Split('\t', ' ')[0]))
+            : "";
 
         var serial = line.Split('\t', ' ')[0];
         var product = await GetVarAsync(serial, "product", ct);
@@ -189,6 +203,8 @@ public sealed partial class DeviceDetector
             BootloaderSource = "Fastboot getvar",
             BootloaderConfidence = isUnlocked.HasValue ? "high" : "low",
             IsUserspaceFastboot = mode == DeviceMode.Fastbootd,
+            DeviceCount = lines.Count,
+            AmbiguousDevices = ambiguous,
             Description = mode == DeviceMode.Fastbootd ? "fastbootd" : "fastboot"
         };
     }

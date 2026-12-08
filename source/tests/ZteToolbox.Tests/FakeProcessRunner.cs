@@ -27,10 +27,12 @@ public sealed class FakeProcessRunner : IProcessRunner
 {
     public List<RecordedCommand> Commands { get; } = [];
     public List<WriteRecord> Writes { get; } = [];
+    public Dictionary<(int Lun, ulong Start, ulong Sectors), byte[]> WrittenPartitions { get; } = [];
     public List<int> BootableDriveValues { get; } = [];
     public List<string> Reboots { get; } = [];
     public bool FailFrpWrite { get; set; }
     public bool FailAblWrite { get; set; }
+    public string? CancelAfterWriteFileName { get; set; }
     public bool GptFailLun0 { get; set; } = true;
     public byte[] GptBytes { get; set; } = GptSynthetic.CreateDefault();
     public int GptLun { get; set; } = 4;
@@ -64,13 +66,17 @@ public sealed class FakeProcessRunner : IProcessRunner
         if (string.IsNullOrWhiteSpace(sendXml)) return Ok();
         if (sendXml.Contains(',')) return Ok(); // FlashXmlsAsync one-session package list.
 
-        if (!File.Exists(sendXml))
+        var searchPath = Arg(args, "--search_path=") ?? "";
+        var sendPath = Path.IsPathRooted(sendXml)
+            ? sendXml
+            : Path.Combine(searchPath, sendXml);
+        if (!File.Exists(sendPath))
             return Fail("sendxml file is missing: " + sendXml);
 
         XDocument document;
         try
         {
-            document = XDocument.Load(sendXml);
+            document = XDocument.Load(sendPath);
         }
         catch (Exception ex)
         {
@@ -107,12 +113,58 @@ public sealed class FakeProcessRunner : IProcessRunner
             return WriteReadResult(args, fileName, lun, start, sectors, sectorSize, label);
 
         var search = Arg(args, "--search_path=") ?? "";
-        Writes.Add(new WriteRecord(label, fileName, Path.Combine(search, fileName), lun, start, sectors));
+        var sourcePath = Path.Combine(search, fileName);
+        Writes.Add(new WriteRecord(label, fileName, sourcePath, lun, start, sectors));
 
         if (FailAblWrite && fileName.Equals("abl_unlock.elf", StringComparison.OrdinalIgnoreCase))
             return Fail("Simulated failure while writing abl_unlock.elf.");
         if (FailFrpWrite && fileName.Equals("frp_unlock.img", StringComparison.OrdinalIgnoreCase))
             return Fail("Simulated failure while writing frp_unlock.img.");
+
+        if (File.Exists(sourcePath))
+        {
+            var source = File.ReadAllBytes(sourcePath);
+            var expected = checked((long)sectors * sectorSize);
+            if (source.Length <= expected)
+            {
+                var stored = new byte[expected];
+                if (WrittenPartitions.TryGetValue((lun, start, sectors), out var previous))
+                    Buffer.BlockCopy(previous, 0, stored, 0, Math.Min(previous.Length, stored.Length));
+                else if (label is "PrimaryGPT" or "BackupGPT")
+                {
+                    var offset = checked((long)start * sectorSize);
+                    if (offset < GptBytes.Length)
+                        Buffer.BlockCopy(GptBytes, (int)offset, stored, 0,
+                            Math.Min(stored.Length, GptBytes.Length - (int)offset));
+                }
+                else
+                {
+                    stored.AsSpan().Fill((byte)(0x40 + lun));
+                }
+                Buffer.BlockCopy(source, 0, stored, 0, source.Length);
+                WrittenPartitions[(lun, start, sectors)] = stored;
+
+                if (label is "PrimaryGPT" or "BackupGPT")
+                {
+                    var offset = checked((long)start * sectorSize);
+                    var needed = checked((int)(offset + stored.Length));
+                    var gpt = GptBytes;
+                    if (gpt.Length < needed)
+                    {
+                        Array.Resize(ref gpt, needed);
+                        GptBytes = gpt;
+                    }
+                    Buffer.BlockCopy(stored, 0, GptBytes, (int)offset, stored.Length);
+                }
+            }
+        }
+        if (CancelAfterWriteFileName is not null
+            && fileName.Equals(CancelAfterWriteFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            CancelAfterWriteFileName = null;
+            throw new OperationCanceledException(
+                "Simulated cancellation immediately after writing " + fileName + ".");
+        }
         return Ok();
     }
 
@@ -124,6 +176,13 @@ public sealed class FakeProcessRunner : IProcessRunner
         var output = Path.Combine(directory, fileName);
         var length = checked((int)(sectors * (ulong)sectorSize));
         var data = new byte[length];
+
+        if (WrittenPartitions.TryGetValue((lun, start, sectors), out var written))
+        {
+            Buffer.BlockCopy(written, 0, data, 0, Math.Min(written.Length, data.Length));
+            File.WriteAllBytes(output, data);
+            return Ok();
+        }
 
         var isGpt = fileName.StartsWith("gpt_main", StringComparison.OrdinalIgnoreCase)
                     || fileName.StartsWith("gpt_backup", StringComparison.OrdinalIgnoreCase);

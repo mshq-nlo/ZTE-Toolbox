@@ -206,6 +206,62 @@ public static class GptParser
         return -1;
     }
 
+    /// <summary>
+    /// Rebuilds a backup GPT block from a switched primary GPT. gpttool edits only
+    /// the primary copy; the backup copy must carry the same entry array or the two
+    /// GPTs disagree after a slot change.
+    /// </summary>
+    public static byte[] RebuildBackupFromPrimary(byte[] primaryData, byte[] backupData, int sectorSize)
+    {
+        if (primaryData is null) throw new ArgumentNullException(nameof(primaryData));
+        if (backupData is null) throw new ArgumentNullException(nameof(backupData));
+        if (sectorSize <= 0) throw new ArgumentOutOfRangeException(nameof(sectorSize));
+
+        // Both inputs must already be structurally valid before any byte is copied.
+        Parse(primaryData, sectorSize);
+        Parse(backupData, sectorSize);
+
+        var primaryHeader = FindHeaderOffset(primaryData, sectorSize);
+        var backupHeader = FindHeaderOffset(backupData, sectorSize);
+        if (primaryHeader < 0 || backupHeader < 0)
+            throw new InvalidDataException("GPT header signature not found.");
+
+        var primaryCount = BitConverter.ToUInt32(primaryData, primaryHeader + 80);
+        var primarySize = BitConverter.ToUInt32(primaryData, primaryHeader + 84);
+        var backupCount = BitConverter.ToUInt32(backupData, backupHeader + 80);
+        var backupSize = BitConverter.ToUInt32(backupData, backupHeader + 84);
+        if (primaryCount != backupCount || primarySize != backupSize)
+            throw new InvalidDataException("Primary and backup GPT entry layouts do not match.");
+
+        var length = checked((long)primaryCount * primarySize);
+        if (length <= 0 || length > int.MaxValue)
+            throw new InvalidDataException("GPT entry array is too large.");
+        var primaryEntries = ResolveEntriesOffset(primaryData, primaryHeader,
+            BitConverter.ToUInt64(primaryData, primaryHeader + 72), sectorSize, length);
+        var backupEntries = ResolveEntriesOffset(backupData, backupHeader,
+            BitConverter.ToUInt64(backupData, backupHeader + 72), sectorSize, length);
+        if (primaryEntries < 0 || backupEntries < 0
+            || primaryEntries + length > primaryData.Length
+            || backupEntries + length > backupData.Length)
+            throw new InvalidDataException("GPT entry array is outside the read buffer.");
+
+        var result = (byte[])backupData.Clone();
+        Buffer.BlockCopy(primaryData, (int)primaryEntries, result, (int)backupEntries, (int)length);
+
+        var entriesCrc = Crc32(result.AsSpan((int)backupEntries, (int)length));
+        BitConverter.GetBytes(entriesCrc).CopyTo(result, backupHeader + 88);
+
+        var headerSize = BitConverter.ToUInt32(result, backupHeader + 12);
+        if (headerSize < 92 || headerSize > sectorSize || backupHeader + headerSize > result.Length)
+            throw new InvalidDataException("Unsupported GPT header size.");
+        result.AsSpan(backupHeader + 16, 4).Clear();
+        var headerCrc = Crc32(result.AsSpan(backupHeader, (int)headerSize));
+        BitConverter.GetBytes(headerCrc).CopyTo(result, backupHeader + 16);
+
+        Parse(result, sectorSize);
+        return result;
+    }
+
     public static ulong ReadAlternateLba(byte[] data, int sectorSize)
     {
         var headerOffset = FindHeaderOffset(data, sectorSize);
