@@ -34,7 +34,7 @@ This project keeps the proven **payload** (the same tools and per-model data) an
 
 ## Download
 
-Grab the latest archive from the [**Releases**](../../releases/latest) page:
+Grab a build from the [**Releases**](../../releases/latest) page:
 
 | File | Contents |
 |---|---|
