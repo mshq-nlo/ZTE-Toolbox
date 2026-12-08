@@ -23,7 +23,7 @@ public partial class App : Application
         base.OnStartup(e);
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
-        TaskScheduler.UnobservedTaskException += (_, args) => args.SetObserved();
+        TaskScheduler.UnobservedTaskException += (_, args) => HandleUnobservedTaskException(args, Services?.Log);
 
         Services = new AppServices();
         try
@@ -41,6 +41,22 @@ public partial class App : Application
             Shutdown(1);
             return;
         }
+    }
+
+    internal static void HandleUnobservedTaskException(
+        UnobservedTaskExceptionEventArgs args, LogService? log)
+    {
+        try
+        {
+            log?.Error("App",
+                args.Exception?.ToString() ?? "Unobserved background task failed without an exception.");
+        }
+        catch
+        {
+            // A logging failure must not hide the observed marker.
+        }
+
+        args.SetObserved();
     }
 
     private static void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)

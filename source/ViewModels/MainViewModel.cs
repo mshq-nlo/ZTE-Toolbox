@@ -25,7 +25,8 @@ public sealed class MainViewModel : ObservableObject
     private double _progressPercent;
     private CancellationTokenSource? _operationCts;
     private readonly CancellationTokenSource _recoveryCts = new();
-    private readonly HashSet<string> _confirmedEdlTargets = new(StringComparer.OrdinalIgnoreCase);
+    private readonly EdlConfirmationCache _edlConfirmations = new();
+    private EdlTargetConfirmation? _lastConfirmedEdlTarget;
     private string _selectedLanguage = "zh-CN";
     private string _slot = "";
     private string _targetSlot = "a";
@@ -86,7 +87,7 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<PartitionLocation> Partitions { get; } = [];
     public ObservableCollection<LogEntry> Logs => _s.Log.Entries;
     public string LogFolder => _s.Log.LogDirectory;
-    public string ApplicationVersion => "2.0.0";
+    public string ApplicationVersion => "2.0.1";
 
     public DeviceSnapshot Device
     {
@@ -671,6 +672,12 @@ public sealed class MainViewModel : ObservableObject
             if (showStatus) SetStatus(L("status.scanning", "Scanning for connected devices..."));
             var snapshot = await _s.Detector.DetectAsync(forceRoot: showStatus);
             Device = snapshot;
+            _edlConfirmations.PruneToLiveTargets(
+                snapshot.Ports.Where(p => p.IsEdl && p.HasComPort).Select(p => p.TargetKey));
+            if (_lastConfirmedEdlTarget is { } confirmedEdl
+                && !snapshot.Ports.Any(p => p.IsEdl && p.HasComPort
+                    && p.TargetKey.Equals(confirmedEdl.TargetKey, StringComparison.OrdinalIgnoreCase)))
+                _lastConfirmedEdlTarget = null;
 
             var selectedName = SelectedPort?.Name;
             var selectedInstance = SelectedPort?.InstanceId;
@@ -877,26 +884,37 @@ public sealed class MainViewModel : ObservableObject
             : new HashSet<DeviceMode> { DeviceMode.Fastboot, DeviceMode.Fastbootd };
         var snapshot = await _s.Detector.DetectAsync(ct);
         Device = snapshot;
-        if (snapshot.HasMultipleDevices)
-            throw new InvalidOperationException(
-                "More than one Android device is connected. Disconnect all but the target phone " +
-                "and scan again. Refusing to guess which device to modify.\n\nDetected: "
-                + snapshot.AmbiguousDevices);
         if (snapshot.IsFastboot && (!bootloaderOnly || snapshot.Mode == DeviceMode.Fastboot))
-            return snapshot.Serial;
+        {
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleDevice(snapshot));
+            return snapshot.Serial.Trim();
+        }
 
         if (snapshot.IsFastboot && bootloaderOnly)
         {
             // fastbootd is userspace fastboot; it cannot run "flashing unlock/lock".
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleDevice(snapshot));
             SetStatus(L("status.rebootingBootloader", "Rebooting from fastbootd to the bootloader..."));
-            await _s.Fastboot.RebootBootloaderAsync(snapshot.Serial, ct);
+            var fresh = await _s.Detector.DetectAsync(ct);
+            Device = fresh;
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckTargetUnchanged(snapshot.Serial, fresh));
+            await _s.Fastboot.RebootBootloaderAsync(fresh.Serial.Trim(), ct);
         }
         else if (snapshot.IsAdb)
         {
-            await _s.Adb.RebootAsync(snapshot.Serial, "bootloader", ct);
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleRebootTarget(snapshot, RebootTransport.Adb));
+            var fresh = await _s.Detector.DetectAsync(ct);
+            Device = fresh;
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckRebootTargetUnchanged(
+                snapshot, fresh, RebootTransport.Adb));
+            await _s.Adb.RebootAsync(fresh.Serial.Trim(), "bootloader", ct);
         }
         else
         {
+            if (snapshot.Mode == DeviceMode.AdbUnauthorized)
+                EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleDevice(snapshot)
+                    ?? new DeviceUiRefusal(
+                        DeviceUiRefusalKind.UnauthorizedAdb, snapshot.Serial.Trim()));
             if (!Confirm(L("prompt.fastboot.title", "Fastboot required"),
                     L("prompt.fastboot.text",
                         "Put the phone into bootloader (fastboot) mode, connect USB, and click Yes to scan again.")))
@@ -909,8 +927,9 @@ public sealed class MainViewModel : ObservableObject
             {
                 var fs = await _s.Detector.WaitForModeAsync(
                     modes, TimeSpan.FromSeconds(60), ct, SetStatus);
+                EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleDevice(fs));
                 Device = fs;
-                return fs.Serial;
+                return fs.Serial.Trim();
             }
             catch (TimeoutException)
             {
@@ -925,8 +944,9 @@ public sealed class MainViewModel : ObservableObject
 
         var result = await _s.Detector.WaitForModeAsync(
             modes, TimeSpan.FromMinutes(2), ct, SetStatus);
+        EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleDevice(result));
         Device = result;
-        return result.Serial;
+        return result.Serial.Trim();
     }
 
     private async Task RequireFastbootUnlockedAsync(string serial, CancellationToken ct)
@@ -984,36 +1004,36 @@ public sealed class MainViewModel : ObservableObject
                 "Refusing to modify this device.");
     }
 
-    private async Task RequireFastbootProductAsync(string serial, ToolboxModel model,
+    private async Task<string> RequireFastbootProductAsync(string serial, ToolboxModel model,
         CancellationToken ct)
     {
-        if (!model.Product.StartsWith("NX", StringComparison.OrdinalIgnoreCase)
-            && !model.Product.StartsWith("PQ", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException(
-                $"The selected model product '{model.Product}' is not a fastboot product. " +
-                "Refusing to run a bootloader lock/unlock command.");
         var product = (await _s.Fastboot.GetVarAsync(serial, "product", ct)).Trim();
-        if (string.IsNullOrWhiteSpace(product))
-            throw new InvalidOperationException(
-                "fastboot did not report a product name. Refusing to run a bootloader lock/unlock command.");
-        var detected = _s.Models.Find(product);
-        if (detected is null
-            || !detected.Product.Equals(model.Product, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException(
-                $"fastboot reports product '{product}', but '{model.Product}' is selected. " +
-                "Refusing to run a bootloader lock/unlock command.");
+        EnsureDeviceUiAllowed(DeviceUiGuard.CheckFastbootProduct(
+            product, model, probe => _s.Models.Find(probe)?.Product));
+        return product;
     }
 
     private async Task<PortInfo> EnterEdlAsync(ToolboxModel model, CancellationToken ct)
     {
         var snapshot = await _s.Detector.DetectAsync(ct);
         Device = snapshot;
+        _edlConfirmations.PruneToLiveTargets(
+            snapshot.Ports.Where(p => p.IsEdl && p.HasComPort).Select(p => p.TargetKey));
         if (snapshot.EdlPorts.Count > 0)
             return ResolveEdlPort(snapshot.Ports);
+
+        if (snapshot.Mode == DeviceMode.AdbUnauthorized)
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleDevice(snapshot)
+                ?? new DeviceUiRefusal(
+                    DeviceUiRefusalKind.UnauthorizedAdb, snapshot.Serial.Trim()));
 
         var autoAttempted = false;
         if (snapshot.IsAdb)
         {
+            // An automatic reboot must have exactly one eligible target, and the
+            // target is re-scanned immediately before the reboot command is sent.
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleRebootTarget(
+                snapshot, RebootTransport.Adb));
             if (!Confirm(L("prompt.edl.title", "Enter EDL (9008) mode"),
                     model.PressKeyToEdl
                         ? L("prompt.edl.pressKey",
@@ -1022,6 +1042,11 @@ public sealed class MainViewModel : ObservableObject
                             "The phone will reboot to EDL (9008) mode. Click Yes to continue.")))
                 throw new OperationCanceledException();
 
+            var live = await _s.Detector.DetectAsync(ct);
+            Device = live;
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckRebootTargetUnchanged(
+                snapshot, live, RebootTransport.Adb));
+            var adbSerial = live.Serial.Trim();
             try
             {
                 if (model.PressKeyToEdl)
@@ -1032,11 +1057,11 @@ public sealed class MainViewModel : ObservableObject
                         ? "bootloader" : "";
                     _s.Log.Info("edl", "ADB reboot target: " +
                                        (string.IsNullOrEmpty(target) ? "system" : target));
-                    await _s.Adb.RebootAsync(snapshot.Serial, target, ct);
+                    await _s.Adb.RebootAsync(adbSerial, target, ct);
                 }
                 else
                 {
-                    await _s.Adb.RebootAsync(snapshot.Serial, "edl", ct);
+                    await _s.Adb.RebootAsync(adbSerial, "edl", ct);
                 }
                 autoAttempted = true;
             }
@@ -1047,12 +1072,19 @@ public sealed class MainViewModel : ObservableObject
         }
         else if (snapshot.IsFastboot)
         {
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleRebootTarget(
+                snapshot, RebootTransport.Fastboot));
             if (!Confirm(L("prompt.edl.title", "Enter EDL (9008) mode"),
                     L("prompt.edl.fastboot", "The phone will reboot from fastboot to EDL (9008). Click Yes to continue.")))
                 throw new OperationCanceledException();
+
+            var live = await _s.Detector.DetectAsync(ct);
+            Device = live;
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckRebootTargetUnchanged(
+                snapshot, live, RebootTransport.Fastboot));
             try
             {
-                await _s.Fastboot.RebootEdlAsync(snapshot.Serial, ct);
+                await _s.Fastboot.RebootEdlAsync(live.Serial.Trim(), ct);
                 autoAttempted = true;
             }
             catch (Exception ex)
@@ -1114,8 +1146,7 @@ public sealed class MainViewModel : ObservableObject
     private async Task<EdlSession> OpenEdlSessionAsync(ToolboxModel model, CancellationToken ct)
     {
         var target = await EnterEdlAsync(model, ct);
-        var targetKey = model.Product + "|" + target.TargetKey;
-        if (!_confirmedEdlTargets.Contains(targetKey))
+        if (!_edlConfirmations.IsConfirmed(model.Product, target.TargetKey))
         {
             var owner = Application.Current?.MainWindow;
             var confirmed = LockConfirmDialog.Show(owner,
@@ -1134,7 +1165,7 @@ public sealed class MainViewModel : ObservableObject
                 L("common.cancel", "Cancel"),
                 model.Product);
             if (!confirmed) throw new OperationCanceledException();
-            _confirmedEdlTargets.Add(targetKey);
+            _edlConfirmations.Confirm(model.Product, target.TargetKey);
         }
 
         // Recheck the exact PnP instance and COM number immediately before opening
@@ -1145,6 +1176,8 @@ public sealed class MainViewModel : ObservableObject
                 "The confirmed EDL device disconnected or its COM port changed. " +
                 "Reconnect the phone and confirm the target again.");
         SelectedPort = live;
+        _lastConfirmedEdlTarget = new EdlTargetConfirmation(
+            model.Product, live.TargetKey, live.Name, live.InstanceId);
         SetStatus(L("status.sendingProgrammer", "Sending the EDL programmer..."));
         var session = await _s.Operations.OpenSessionAsync(model, live.Number, SelectedMemory, ct);
         SetStatus(L("status.edlReady", "EDL is ready. Storage: ") + session.Memory.ToUpperInvariant());
@@ -1171,15 +1204,28 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        var warning = L("unlock.confirmUnlock",
-            "Unlocking the bootloader wipes all user data and disables verified boot. The phone may show a warning screen on every boot.\n\nThe app will first create a safety backup of the original partitions in the backup folder.\n\nDo you want to continue?");
-        if (!Confirm(L("op.unlock", "Unlock bootloader"), warning, destructive: true))
+        var plan = UnlockPlanPolicy.Build(model.BlPlan);
+        var warningFallback = plan.CreatesEdlSafetyBackup
+            ? "Unlocking the bootloader wipes all user data and disables verified boot. The phone may show a warning screen on every boot.\n\nFor this EDL-based scheme the app first creates a safety backup of the original partitions in the backup folder.\n\nDo you want to continue?"
+            : "DIRECT FASTBOOT UNLOCK - no EDL safety backup.\n\nThis scheme runs fastboot flashing unlock directly. The app does not use EDL, does not read the original partitions, and does not create a safety backup or a backup manifest.\n\nUnlocking wipes all user data and disables verified boot. You must make your own full external backup before continuing. A failed unlock without a backup can leave the phone unbootable with no way to restore it.\n\nDevice: {0}\n\nDo you want to continue?";
+        var warning = _s.Localization.Format(plan.WarningKey, warningFallback, model.DisplayName);
+        var title = plan.CreatesEdlSafetyBackup
+            ? L("op.unlock", "Unlock bootloader")
+            : L(plan.TitleKey, "Direct fastboot unlock (no EDL backup)");
+        if (!Confirm(title, warning, destructive: true))
             return;
 
-        if (model.BlPlan.Equals("direct", StringComparison.OrdinalIgnoreCase))
+        if (UnlockPlanPolicy.IsDirect(model.BlPlan))
         {
+            if (plan.RequiresExternalBackupAssertion
+                && !ConfirmDirectUnlockExternalBackup(model))
+                return;
+
             var fastbootSerial = await RequireFastbootAsync(ct, bootloaderOnly: true);
             await RequireFastbootProductAsync(fastbootSerial, model, ct);
+            _s.Log.Warn("unlock", "Direct fastboot unlock: the app does not create an EDL " +
+                                   "safety backup or backup manifest. Only the user-asserted " +
+                                   "external backup exists.");
             SetStatus(L("status.fastbootUnlock", "Running fastboot flashing unlock..."));
             await _s.Fastboot.UnlockAsync(fastbootSerial, ct);
             MessageBox.Show(L("unlock.deviceConfirm",
@@ -1230,7 +1276,8 @@ public sealed class MainViewModel : ObservableObject
                 // flashabl / avb: boot to fastboot, run the unlock command, then restore.
                 await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
                 var serial = await RequireFastbootAsync(ct, bootloaderOnly: true);
-                await RequireFastbootProductAsync(serial, model, ct);
+                var fastbootProduct = await RequireFastbootProductAsync(serial, model, ct);
+                ConfirmFastbootAfterEdl(_lastConfirmedEdlTarget, model, serial, fastbootProduct);
                 var unlocked = await _s.Fastboot.GetVarAsync(serial, "unlocked", ct);
                 var ranUnlock = false;
                 if (unlocked.Equals("yes", StringComparison.OrdinalIgnoreCase))
@@ -1293,38 +1340,45 @@ public sealed class MainViewModel : ObservableObject
     {
         var snapshot = await _s.Detector.DetectAsync(ct, forceRoot: true);
         Device = snapshot;
+        if (snapshot.IsConnected)
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleDevice(snapshot));
+
+        var cameFromEdl = snapshot.Mode == DeviceMode.Edl;
+        EdlTargetConfirmation? edlTransition = null;
+        if (cameFromEdl)
+        {
+            var edlPort = snapshot.EdlPort
+                ?? throw new InvalidOperationException(L("error.edlTargetAmbiguous",
+                    "Cannot identify a single EDL port for the fastboot transition. " +
+                    "Reconnect the phone and scan again."));
+            edlTransition = new EdlTargetConfirmation(
+                model.Product, edlPort.TargetKey, edlPort.Name, edlPort.InstanceId);
+        }
 
         if (snapshot.IsAdb)
         {
             var rooted = snapshot.Root.IsDetected || snapshot.Root.ManagerInstalled
                          || await _s.Adb.IsRootAsync(snapshot.Serial, ct)
                          || await _s.Adb.HasPackageAsync(snapshot.Serial, "com.topjohnwu.magisk", ct);
-            if (rooted)
-            {
-                var manager = string.IsNullOrWhiteSpace(snapshot.Root.Manager)
-                    ? "root / Magisk"
-                    : snapshot.Root.Manager;
-                MessageBox.Show(_s.Localization.Format("unlock.lockRootBlocked",
-                        "Root or Magisk was detected on the phone ({0}). Flash the stock boot/init_boot image and remove root before locking the bootloader.",
-                        manager),
-                    L("op.lock", "Lock bootloader"), MessageBoxButton.OK, MessageBoxImage.Error);
-                return;
-            }
+            var manager = string.IsNullOrWhiteSpace(snapshot.Root.Manager)
+                ? "root / Magisk"
+                : snapshot.Root.Manager;
 
             var verifiedBoot = (await _s.Adb.GetPropAsync(snapshot.Serial,
                 "ro.boot.verifiedbootstate", ct)).Trim();
             var locked = (await _s.Adb.GetPropAsync(snapshot.Serial,
                 "ro.boot.flash.locked", ct)).Trim();
-            if (verifiedBoot.Equals("green", StringComparison.OrdinalIgnoreCase)
-                && locked == "1")
-                throw new InvalidOperationException(
-                    "The bootloader is already locked and verified boot is green. Nothing to do.");
-            if (!verifiedBoot.Equals("green", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    "ADB reports verified boot state '" + (verifiedBoot.Length == 0 ? "unknown" : verifiedBoot) +
-                    "', not green. The app cannot prove that boot/init_boot and the system are stock. " +
-                    "Flash the full stock firmware, remove root, then lock from fastboot.");
+            EnsureDeviceUiAllowed(DeviceUiGuard.CheckAdbLockPreconditions(
+                verifiedBoot, locked, rooted, manager));
+            _s.Log.Info("unlock", "Bootloader lock preconditions verified by the app over ADB: " +
+                                   "verifiedbootstate=green, ro.boot.flash.locked=" + locked +
+                                   ", no root/Magisk. This is not a cryptographic firmware attestation.");
             if (!ConfirmBootloaderLock(model)) return;
+        }
+        else if (snapshot.Mode == DeviceMode.Fastbootd)
+        {
+            EnsureDeviceUiAllowed(new DeviceUiRefusal(
+                DeviceUiRefusalKind.UserspaceFastboot, snapshot.Serial.Trim()));
         }
         else if (!ConfirmFastbootLock(model))
         {
@@ -1332,22 +1386,21 @@ public sealed class MainViewModel : ObservableObject
         }
         else
         {
-            _s.Log.Warn("unlock", "Bootloader lock proceeds on an unverified fastboot claim: " +
-                                   "the user confirmed stock boot/init_boot manually.");
+            _s.Log.Warn("unlock", "Bootloader lock stock state is USER-ASSERTED, not verified by the app: " +
+                                   "fastboot cannot read boot/init_boot or attest the firmware. " +
+                                   "The user confirmed a stock boot image and no root manually.");
         }
 
         // Locking never uses the EDL unlock exploit path. A fastboot lock leaves every
         // partition untouched and is the only safe operation the native toolbox can offer.
         var lockSerial = await RequireFastbootAsync(ct, bootloaderOnly: true);
-        await RequireFastbootProductAsync(lockSerial, model, ct);
+        var lockProduct = await RequireFastbootProductAsync(lockSerial, model, ct);
+        if (cameFromEdl)
+            ConfirmFastbootAfterEdl(edlTransition, model, lockSerial, lockProduct);
         SetStatus(L("status.fastbootLock", "Running fastboot flashing lock..."));
         await _s.Fastboot.LockAsync(lockSerial, ct);
         var unlockState = (await _s.Fastboot.GetVarAsync(lockSerial, "unlocked", ct)).Trim();
-        if (!unlockState.Equals("no", StringComparison.OrdinalIgnoreCase)
-            && !unlockState.Equals("false", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException(
-                "fastboot still reports unlocked='" + (unlockState.Length == 0 ? "unknown" : unlockState) +
-                "' after the lock command. Do not assume the bootloader is locked.");
+        EnsureDeviceUiAllowed(DeviceUiGuard.CheckLockStateAfterCommand(unlockState));
         MessageBox.Show(L("unlock.lockDeviceConfirm",
                 "Confirm the bootloader lock on the phone screen if prompted. The phone may reboot."),
             L("op.lock", "Lock bootloader"), MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1357,8 +1410,11 @@ public sealed class MainViewModel : ObservableObject
     {
         var owner = Application.Current?.MainWindow;
         var title = L("unlock.lockWarning1Title", "Lock the bootloader?");
-        var message = L("unlock.lockWarning1Text",
-            "Are you sure you want to lock the bootloader?\n\nLocking is only safe with fully stock firmware, a stock boot image, and no root or system modifications.");
+        var message = L("unlock.lockVerifiedByAppHeader",
+                            "APP-VERIFIED STATE: ADB reports verified boot green and no root/Magisk. This is not a cryptographic stock-firmware attestation.") +
+                        "\n\n" +
+                        L("unlock.lockWarning1Text",
+                            "Are you sure you want to lock the bootloader?\n\nLocking is only safe with fully stock firmware, a stock boot image, and no root or system modifications.");
         if (!SafetyConfirmDialog.Show(owner, title, message,
                 L("common.yes", "Yes"), L("common.noGoBack", "No, go back"), 3))
             return false;
@@ -1377,14 +1433,72 @@ public sealed class MainViewModel : ObservableObject
     {
         var owner = Application.Current?.MainWindow;
         var title = L("unlock.fastbootLockTitle", "Confirm bootloader lock");
-        var message = _s.Localization.Format("unlock.fastbootLockText",
-            "The phone is connected in fastboot mode, so the app cannot verify that boot/init_boot is stock.\n\nLocking a phone with a patched boot image can hard-brick it. Flash the stock boot/init_boot image and remove root first.\n\nDevice: {0}",
-            model.ShortName);
+        var message = L("unlock.lockUserAssertedHeader",
+                            "USER-ASSERTED STOCK STATE - NOT verified by the app. Fastboot cannot read boot/init_boot or attest the installed firmware.") +
+                        "\n\n" +
+                        _s.Localization.Format("unlock.fastbootLockText",
+                            "The phone is connected in fastboot mode, so the app cannot verify that boot/init_boot is stock.\n\nLocking a phone with a patched boot image can hard-brick it. Flash the stock boot/init_boot image and remove root first.\n\nDevice: {0}",
+                            model.ShortName);
         return LockConfirmDialog.Show(owner, title, message,
             L("unlock.fastbootLockCheck", "I flashed the stock boot/init_boot image and removed root."),
             L("unlock.fastbootLockInputLabel", "Type LOCK to confirm:"),
             L("unlock.fastbootLockConfirm", "Lock bootloader"),
             L("common.cancel", "Cancel"), "LOCK");
+    }
+
+    private bool ConfirmDirectUnlockExternalBackup(ToolboxModel model)
+    {
+        var owner = Application.Current?.MainWindow;
+        var confirmed = LockConfirmDialog.Show(owner,
+            L("unlock.directBackupTitle", "External backup required"),
+            _s.Localization.Format("unlock.directBackupText",
+                "The direct fastboot unlock does not use EDL. The app cannot and will not create " +
+                "an EDL safety backup or a backup manifest for this phone.\n\n" +
+                "There is no app-verified backup to restore if unlocking fails. Make a full " +
+                "external backup (for example a full EDL backup with another tool), store it " +
+                "outside the phone, and type BACKUP only after it is complete.\n\nDevice: {0}",
+                model.DisplayName),
+            L("unlock.directBackupCheck",
+                "I made a full external backup and I understand the app will not create one."),
+            L("unlock.directBackupInputLabel", "Type BACKUP to confirm:"),
+            L("unlock.directBackupConfirm", "Continue to fastboot unlock"),
+            L("common.cancel", "Cancel"),
+            "BACKUP");
+        if (confirmed)
+            _s.Log.Info("unlock", "Direct fastboot unlock: user asserted an external backup. " +
+                                   "No EDL safety backup or manifest is created by the app.");
+        return confirmed;
+    }
+
+    private void ConfirmFastbootAfterEdl(EdlTargetConfirmation? edl, ToolboxModel model,
+        string serial, string product)
+    {
+        if (!CrossModeTargetGuard.RequiresFreshPhysicalConfirmation(edl, serial, product))
+            throw new InvalidOperationException(L("error.crossModeConfirmationRequired",
+                "The EDL-to-fastboot target confirmation was skipped. " +
+                "Refusing to send a bootloader command."));
+
+        var spec = CrossModeTargetGuard.BuildFastbootConfirmation(serial, product, model.Product);
+        var owner = Application.Current?.MainWindow;
+        var confirmed = LockConfirmDialog.Show(owner,
+            L(spec.TitleKey, "Confirm the fastboot target"),
+            _s.Localization.Format(spec.MessageKey,
+                "The phone has rebooted from EDL into fastboot. EDL cannot report a serial or " +
+                "product, so the app cannot prove that this is the same physical phone. " +
+                "A matching product code alone is not proof.\n\n" +
+                "Fastboot serial: {0}\nFastboot product: {1}\nSelected model: {2}\n\n" +
+                "Physically check the phone and type its fastboot serial exactly.",
+                serial, product, model.Product),
+            L(spec.CheckKey,
+                "I physically checked that this phone is the same unit I confirmed in EDL."),
+            L(spec.InputLabelKey, "Type the fastboot serial to confirm:"),
+            L(spec.ConfirmKey, "Continue with fastboot"),
+            L("common.cancel", "Cancel"),
+            spec.RequiredWord);
+        if (!confirmed) throw new OperationCanceledException();
+        _s.Log.Info("unlock", "EDL-to-fastboot target confirmed by typed fastboot serial " +
+                               serial + " (product " + product + ", model " + model.Product +
+                               "). Physical linkage is user-asserted, not proven by EDL.");
     }
 
     private void ConfirmWipeAfterPhoneUnlock(UnlockBackupManifest manifest)
@@ -2314,6 +2428,8 @@ public sealed class MainViewModel : ObservableObject
             Device = snapshot;
             if (snapshot.IsAdb)
             {
+                EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleDevice(snapshot));
+                var adbSerial = snapshot.Serial.Trim();
                 var adbTarget = target switch
                 {
                     "system" => "",
@@ -2324,27 +2440,29 @@ public sealed class MainViewModel : ObservableObject
                     "poweroff" => "-p",
                     _ => ""
                 };
-                await _s.Adb.RebootAsync(snapshot.Serial, adbTarget, ct);
+                await _s.Adb.RebootAsync(adbSerial, adbTarget, ct);
                 return;
             }
             if (snapshot.IsFastboot)
             {
+                EnsureDeviceUiAllowed(DeviceUiGuard.CheckSingleDevice(snapshot));
+                var fastbootSerial = snapshot.Serial.Trim();
                 switch (target)
                 {
                     case "recovery":
-                        await _s.Fastboot.RunAsyncOemRebootRecoveryAsync(snapshot.Serial, ct);
+                        await _s.Fastboot.RunAsyncOemRebootRecoveryAsync(fastbootSerial, ct);
                         break;
                     case "edl":
-                        await _s.Fastboot.RebootEdlAsync(snapshot.Serial, ct);
+                        await _s.Fastboot.RebootEdlAsync(fastbootSerial, ct);
                         break;
                     case "fastbootd":
-                        await _s.Fastboot.RebootFastbootdAsync(snapshot.Serial, ct);
+                        await _s.Fastboot.RebootFastbootdAsync(fastbootSerial, ct);
                         break;
                     case "bootloader":
-                        await _s.Fastboot.RebootBootloaderAsync(snapshot.Serial, ct);
+                        await _s.Fastboot.RebootBootloaderAsync(fastbootSerial, ct);
                         break;
                     default:
-                        await _s.Fastboot.RebootAsync(snapshot.Serial, "", ct);
+                        await _s.Fastboot.RebootAsync(fastbootSerial, "", ct);
                         break;
                 }
                 return;
@@ -2651,4 +2769,314 @@ public sealed class MainViewModel : ObservableObject
         var value = _s.Localization[key];
         return value.Equals(key, StringComparison.Ordinal) ? fallback : value;
     }
+
+    private void EnsureDeviceUiAllowed(DeviceUiRefusal? refusal)
+    {
+        if (refusal is null) return;
+        var fallback = DeviceUiMessage.Fallback(refusal);
+        var key = DeviceUiMessage.Key(refusal.Kind);
+        var message = refusal.Detail2.Length > 0
+            ? _s.Localization.Format(key, fallback, refusal.Detail, refusal.Detail2)
+            : refusal.Detail.Length > 0
+                ? _s.Localization.Format(key, fallback, refusal.Detail)
+                : L(key, fallback);
+        throw new InvalidOperationException(message);
+    }
+}
+
+public enum RebootTransport
+{
+    Adb,
+    Fastboot
+}
+
+public enum DeviceUiRefusalKind
+{
+    MultipleDevices,
+    AmbiguousDevices,
+    UnauthorizedAdb,
+    NotInAdb,
+    NotInFastboot,
+    UserspaceFastboot,
+    MissingSerial,
+    TargetChanged,
+    RootOrMagisk,
+    AlreadyLocked,
+    VerifiedBootNotGreen,
+    FastbootProductNotSupported,
+    FastbootProductMissing,
+    FastbootProductMismatch,
+    LockStateNotVerified
+}
+
+public sealed record DeviceUiRefusal(DeviceUiRefusalKind Kind, string Detail = "", string Detail2 = "");
+
+public static class DeviceUiMessage
+{
+    public static string Key(DeviceUiRefusalKind kind) => kind switch
+    {
+        DeviceUiRefusalKind.MultipleDevices => "error.multipleDevices",
+        DeviceUiRefusalKind.AmbiguousDevices => "error.ambiguousDevices",
+        DeviceUiRefusalKind.UnauthorizedAdb => "error.adbUnauthorized",
+        DeviceUiRefusalKind.NotInAdb => "error.rebootNeedAdb",
+        DeviceUiRefusalKind.NotInFastboot => "error.rebootNeedFastboot",
+        DeviceUiRefusalKind.UserspaceFastboot => "error.rebootFastbootd",
+        DeviceUiRefusalKind.MissingSerial => "error.deviceSerialMissing",
+        DeviceUiRefusalKind.TargetChanged => "error.rebootTargetChanged",
+        DeviceUiRefusalKind.RootOrMagisk => "unlock.lockRootBlocked",
+        DeviceUiRefusalKind.AlreadyLocked => "error.alreadyLockedVerified",
+        DeviceUiRefusalKind.VerifiedBootNotGreen => "error.lockVerifiedBootNotGreen",
+        DeviceUiRefusalKind.FastbootProductNotSupported => "error.lockProductNotSupported",
+        DeviceUiRefusalKind.FastbootProductMissing => "error.lockProductMissing",
+        DeviceUiRefusalKind.FastbootProductMismatch => "error.lockProductMismatch",
+        DeviceUiRefusalKind.LockStateNotVerified => "error.lockStateNotVerified",
+        _ => "error.deviceSelection"
+    };
+
+    public static string Fallback(DeviceUiRefusal refusal) => refusal.Kind switch
+    {
+        DeviceUiRefusalKind.MultipleDevices =>
+            "More than one Android device is connected. Disconnect all but the target phone and scan " +
+            "again. Refusing to guess which phone to use.\n\nDetected: " + refusal.Detail,
+        DeviceUiRefusalKind.AmbiguousDevices =>
+            "The device list is ambiguous. Disconnect all but the target phone and scan again. " +
+            "Refusing to guess which phone to use.\n\nDetected: " + refusal.Detail,
+        DeviceUiRefusalKind.UnauthorizedAdb =>
+            "ADB reports the device as unauthorized (serial: " + refusal.Detail + "). Unlock the phone " +
+            "screen, accept the USB debugging prompt, then scan again.",
+        DeviceUiRefusalKind.NotInAdb =>
+            "The phone is not connected in ADB mode. Reconnect it with USB debugging enabled and scan again.",
+        DeviceUiRefusalKind.NotInFastboot =>
+            "The phone is not connected in bootloader (fastboot) mode. Refusing to continue.",
+        DeviceUiRefusalKind.UserspaceFastboot =>
+            "The phone is in fastbootd (userspace fastboot), not the real bootloader. " +
+            "Refusing this operation; use bootloader mode.",
+        DeviceUiRefusalKind.MissingSerial =>
+            "The connected device did not report a serial number. Refusing to guess which phone to use.",
+        DeviceUiRefusalKind.TargetChanged =>
+            "The connected device changed between the scan and the reboot (was '" + refusal.Detail +
+            "', now '" + refusal.Detail2 + "'). Nothing was rebooted. Scan again and retry.",
+        DeviceUiRefusalKind.RootOrMagisk =>
+            "Root or Magisk was detected on the phone (" + refusal.Detail + "). Flash the stock " +
+            "boot/init_boot image and remove root before locking the bootloader.",
+        DeviceUiRefusalKind.AlreadyLocked =>
+            "The bootloader is already locked and verified boot is green. Nothing to do.",
+        DeviceUiRefusalKind.VerifiedBootNotGreen =>
+            "ADB reports verified boot state '" + (refusal.Detail.Length == 0 ? "unknown" : refusal.Detail) +
+            "', not green. The app cannot prove that boot/init_boot and the system are stock. " +
+            "Flash the full stock firmware, remove root, then lock from fastboot.",
+        DeviceUiRefusalKind.FastbootProductNotSupported =>
+            "The selected model product '" + refusal.Detail + "' is not a fastboot product. " +
+            "Refusing to run a bootloader lock/unlock command.",
+        DeviceUiRefusalKind.FastbootProductMissing =>
+            "fastboot did not report a product name. Refusing to run a bootloader lock/unlock command.",
+        DeviceUiRefusalKind.FastbootProductMismatch =>
+            "fastboot reports product '" + refusal.Detail + "', but '" + refusal.Detail2 +
+            "' is selected. Refusing to run a bootloader lock/unlock command.",
+        DeviceUiRefusalKind.LockStateNotVerified =>
+            "fastboot still reports unlocked='" + (refusal.Detail.Length == 0 ? "unknown" : refusal.Detail) +
+            "' after the lock command. Do not assume the bootloader is locked.",
+        _ => "The device state does not allow this operation."
+    };
+}
+
+public static class DeviceUiGuard
+{
+    public static DeviceUiRefusal? CheckSingleDevice(DeviceSnapshot snapshot)
+    {
+        if (snapshot.HasMultipleDevices)
+            return new DeviceUiRefusal(DeviceUiRefusalKind.MultipleDevices, SerialList(snapshot));
+        if (!string.IsNullOrWhiteSpace(snapshot.AmbiguousDevices))
+            return new DeviceUiRefusal(DeviceUiRefusalKind.AmbiguousDevices,
+                snapshot.AmbiguousDevices.Trim());
+        if (string.IsNullOrWhiteSpace(snapshot.Serial))
+            return new DeviceUiRefusal(DeviceUiRefusalKind.MissingSerial);
+        return null;
+    }
+
+    public static DeviceUiRefusal? CheckSingleRebootTarget(DeviceSnapshot snapshot, RebootTransport transport)
+    {
+        var single = CheckSingleDevice(snapshot);
+        if (single is not null) return single;
+
+        if (transport == RebootTransport.Adb)
+        {
+            if (snapshot.Mode == DeviceMode.AdbUnauthorized)
+                return new DeviceUiRefusal(DeviceUiRefusalKind.UnauthorizedAdb, snapshot.Serial.Trim());
+            if (!snapshot.IsAdb)
+                return new DeviceUiRefusal(DeviceUiRefusalKind.NotInAdb, snapshot.Mode.ToString());
+            return null;
+        }
+
+        if (snapshot.Mode == DeviceMode.Fastbootd)
+            return new DeviceUiRefusal(DeviceUiRefusalKind.UserspaceFastboot, snapshot.Serial.Trim());
+        if (!snapshot.IsFastboot)
+            return new DeviceUiRefusal(DeviceUiRefusalKind.NotInFastboot, snapshot.Mode.ToString());
+        return null;
+    }
+
+    public static DeviceUiRefusal? CheckRebootTargetUnchanged(DeviceSnapshot before,
+        DeviceSnapshot after, RebootTransport transport)
+    {
+        var check = CheckSingleRebootTarget(after, transport);
+        if (check is not null) return check;
+        var previous = (before.Serial ?? "").Trim();
+        var current = after.Serial.Trim();
+        if (!current.Equals(previous, StringComparison.OrdinalIgnoreCase))
+            return new DeviceUiRefusal(DeviceUiRefusalKind.TargetChanged, previous, current);
+        return null;
+    }
+
+    public static DeviceUiRefusal? CheckTargetUnchanged(string beforeSerial, DeviceSnapshot after)
+    {
+        var check = CheckSingleDevice(after);
+        if (check is not null) return check;
+        var previous = (beforeSerial ?? "").Trim();
+        var current = after.Serial.Trim();
+        if (!current.Equals(previous, StringComparison.OrdinalIgnoreCase))
+            return new DeviceUiRefusal(DeviceUiRefusalKind.TargetChanged, previous, current);
+        return null;
+    }
+
+    public static DeviceUiRefusal? CheckAdbLockPreconditions(string verifiedBootState,
+        string flashLocked, bool rooted, string rootDescription)
+    {
+        if (rooted)
+            return new DeviceUiRefusal(DeviceUiRefusalKind.RootOrMagisk,
+                string.IsNullOrWhiteSpace(rootDescription) ? "root / Magisk" : rootDescription);
+        if (verifiedBootState.Equals("green", StringComparison.OrdinalIgnoreCase)
+            && flashLocked.Trim() == "1")
+            return new DeviceUiRefusal(DeviceUiRefusalKind.AlreadyLocked);
+        if (!verifiedBootState.Equals("green", StringComparison.OrdinalIgnoreCase))
+            return new DeviceUiRefusal(DeviceUiRefusalKind.VerifiedBootNotGreen, verifiedBootState.Trim());
+        return null;
+    }
+
+    public static DeviceUiRefusal? CheckFastbootLockTarget(DeviceSnapshot snapshot)
+    {
+        var single = CheckSingleDevice(snapshot);
+        if (single is not null) return single;
+        if (snapshot.Mode == DeviceMode.Fastbootd)
+            return new DeviceUiRefusal(DeviceUiRefusalKind.UserspaceFastboot, snapshot.Serial.Trim());
+        if (snapshot.Mode != DeviceMode.Fastboot)
+            return new DeviceUiRefusal(DeviceUiRefusalKind.NotInFastboot, snapshot.Mode.ToString());
+        return null;
+    }
+
+    public static DeviceUiRefusal? CheckFastbootProduct(string reportedProduct, ToolboxModel model,
+        Func<string, string?> resolveProduct)
+    {
+        if (!model.Product.StartsWith("NX", StringComparison.OrdinalIgnoreCase)
+            && !model.Product.StartsWith("PQ", StringComparison.OrdinalIgnoreCase))
+            return new DeviceUiRefusal(DeviceUiRefusalKind.FastbootProductNotSupported, model.Product);
+        var product = (reportedProduct ?? "").Trim();
+        if (product.Length == 0)
+            return new DeviceUiRefusal(DeviceUiRefusalKind.FastbootProductMissing);
+        var detected = resolveProduct(product);
+        if (detected is null || !detected.Equals(model.Product, StringComparison.OrdinalIgnoreCase))
+            return new DeviceUiRefusal(DeviceUiRefusalKind.FastbootProductMismatch,
+                product, model.Product);
+        return null;
+    }
+
+    public static DeviceUiRefusal? CheckLockStateAfterCommand(string unlockState)
+    {
+        var state = (unlockState ?? "").Trim();
+        if (state.Equals("no", StringComparison.OrdinalIgnoreCase)
+            || state.Equals("false", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return new DeviceUiRefusal(DeviceUiRefusalKind.LockStateNotVerified, state);
+    }
+
+    private static string SerialList(DeviceSnapshot snapshot)
+    {
+        if (!string.IsNullOrWhiteSpace(snapshot.AmbiguousDevices))
+            return snapshot.AmbiguousDevices.Trim();
+        return string.IsNullOrWhiteSpace(snapshot.Serial) ? "unknown" : snapshot.Serial.Trim();
+    }
+}
+
+public sealed record EdlTargetConfirmation(string Product, string TargetKey, string PortName,
+    string InstanceId = "");
+
+public sealed class EdlConfirmationCache
+{
+    private readonly HashSet<string> _keys = new(StringComparer.OrdinalIgnoreCase);
+
+    public int Count => _keys.Count;
+
+    public bool IsConfirmed(string product, string targetKey) =>
+        _keys.Contains(Key(product, targetKey));
+
+    public void Confirm(string product, string targetKey)
+    {
+        if (string.IsNullOrWhiteSpace(product) || string.IsNullOrWhiteSpace(targetKey)) return;
+        _keys.Add(Key(product, targetKey));
+    }
+
+    public void Clear() => _keys.Clear();
+
+    public void PruneToLiveTargets(IEnumerable<string> liveEdlTargetKeys)
+    {
+        var live = (liveEdlTargetKeys ?? Array.Empty<string>())
+            .Where(key => !string.IsNullOrWhiteSpace(key))
+            .ToArray();
+        if (live.Length == 0)
+        {
+            _keys.Clear();
+            return;
+        }
+
+        _keys.RemoveWhere(key => !live.Any(target =>
+            key.EndsWith("|" + target, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static string Key(string product, string targetKey) => product + "|" + targetKey;
+}
+
+public sealed record CrossModeConfirmationSpec(string TitleKey, string MessageKey, string CheckKey,
+    string InputLabelKey, string ConfirmKey, string RequiredWord, bool PhysicalLinkProven);
+
+public static class CrossModeTargetGuard
+{
+    public static bool RequiresFreshPhysicalConfirmation(EdlTargetConfirmation? edlConfirmation,
+        string fastbootSerial, string fastbootProduct)
+    {
+        // EDL does not expose a serial or product that can be tied to the fastboot
+        // serial, so a matching product string is not proof of the same physical unit.
+        // Every EDL-to-fastboot transition therefore needs a fresh confirmation.
+        return edlConfirmation is not null;
+    }
+
+    public static CrossModeConfirmationSpec BuildFastbootConfirmation(string fastbootSerial,
+        string fastbootProduct, string modelProduct)
+    {
+        var serial = (fastbootSerial ?? "").Trim();
+        if (serial.Length == 0)
+            throw new ArgumentException("A fastboot serial is required for confirmation.",
+                nameof(fastbootSerial));
+        return new CrossModeConfirmationSpec(
+            "unlock.crossModeFastbootTitle",
+            "unlock.crossModeFastbootText",
+            "unlock.crossModeFastbootCheck",
+            "unlock.crossModeFastbootInputLabel",
+            "unlock.crossModeFastbootConfirm",
+            serial,
+            PhysicalLinkProven: false);
+    }
+}
+
+public sealed record UnlockConfirmationSpec(string TitleKey, string WarningKey,
+    bool CreatesEdlSafetyBackup, bool RequiresExternalBackupAssertion);
+
+public static class UnlockPlanPolicy
+{
+    public static bool IsDirect(string blPlan) =>
+        (blPlan ?? "").Trim().Equals("direct", StringComparison.OrdinalIgnoreCase);
+
+    public static UnlockConfirmationSpec Build(string blPlan) => IsDirect(blPlan)
+        ? new UnlockConfirmationSpec("unlock.directTitle", "unlock.confirmDirectUnlock",
+            CreatesEdlSafetyBackup: false, RequiresExternalBackupAssertion: true)
+        : new UnlockConfirmationSpec("op.unlock", "unlock.confirmUnlock",
+            CreatesEdlSafetyBackup: true, RequiresExternalBackupAssertion: false);
 }

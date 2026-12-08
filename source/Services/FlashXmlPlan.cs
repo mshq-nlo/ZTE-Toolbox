@@ -3,6 +3,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using ZteToolbox.Models;
 
 namespace ZteToolbox.Services;
 
@@ -131,57 +132,251 @@ public sealed class FlashXmlPlan
     {
         if (tables.Count == 0)
             throw new InvalidOperationException("No live GPT is available; refusing to flash.");
+        var normalized = EdlStorage.Normalize(memory);
         var sectorSize = EdlStorage.SectorSize(memory);
+        var primarySectors = normalized == EdlStorage.Emmc ? 34ul : 6ul;
+        var maximumLun = normalized == EdlStorage.Emmc ? 0 : 5;
         var byLun = tables.ToDictionary(t => t.Lun);
-        foreach (var program in EnumeratePrograms())
+        foreach (var file in Files)
         {
-            if (!byLun.TryGetValue(program.File.Index, out var table))
+            var xmlName = Path.GetFileName(file.Path);
+            if (file.Index < 0 || file.Index > maximumLun)
                 throw new InvalidOperationException(
-                    $"{Path.GetFileName(program.File.Path)} targets LUN {program.File.Index}, " +
-                    "but that LUN has no readable GPT.");
-            if (program.SectorSize != table.Partitions.FirstOrDefault()?.SectorSize
-                && program.SectorSize != sectorSize)
+                    $"{xmlName} targets LUN {file.Index}, which is not a supported {normalized} LUN. " +
+                    "Refusing to flash.");
+            if (!byLun.TryGetValue(file.Index, out var table))
                 throw new InvalidOperationException(
-                    $"{Path.GetFileName(program.File.Path)}: sector size does not match the live GPT.");
+                    $"{xmlName} targets LUN {file.Index}, but that LUN has no readable GPT.");
 
-            var label = program.Label;
-            if (label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase))
-            {
-                var count = memory == EdlStorage.Emmc ? 34ul : 6ul;
-                if (program.Start != 0 || program.Count != count)
-                    throw new InvalidOperationException(
-                        $"PrimaryGPT on LUN {table.Lun} must target start 0 with {count} sectors.");
-                continue;
-            }
-            if (label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!program.SymbolicStart)
-                    throw new InvalidOperationException(
-                        $"BackupGPT on LUN {table.Lun} must use NUM_DISK_SECTORS-N. address form.");
-                if (program.Count != table.BackupGptSectors)
-                    throw new InvalidOperationException(
-                        $"BackupGPT on LUN {table.Lun} has {program.Count} sectors, " +
-                        $"but the live backup GPT occupies {table.BackupGptSectors}.");
-                continue;
-            }
+            var programs = EnumeratePrograms(file).ToList();
+            ValidateGptPrograms(file, programs, table, normalized, primarySectors, sectorSize);
+            var packageGpt = LoadPackageGpt(file, programs, sectorSize);
 
-            var partition = table.Partitions.FirstOrDefault(p =>
-                p.Name.Equals(label, StringComparison.OrdinalIgnoreCase));
-            if (partition is null)
-                throw new InvalidOperationException(
-                    $"Package partition '{label}' does not exist on LUN {table.Lun}. Refusing to flash.");
-            if (program.Start != partition.StartSector || program.Count != partition.SectorCount)
-                throw new InvalidOperationException(
-                    $"Package partition '{label}' targets LUN {table.Lun} sectors " +
-                    $"{program.Start}..{program.Start + program.Count - 1}, but the live GPT has " +
-                    $"{partition.StartSector}..{partition.EndSector}. Refusing to flash.");
+            foreach (var program in programs)
+            {
+                if (program.SectorSize != sectorSize)
+                    throw new InvalidOperationException(
+                        $"{xmlName}: SECTOR_SIZE_IN_BYTES is {program.SectorSize}, but {memory} requires {sectorSize}.");
+
+                var label = program.Label;
+                if (label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (packageGpt is not null)
+                    {
+                        var diskLastLba = table.BackupGptStart + table.BackupGptSectors - 1;
+                        if (packageGpt.Primary.Header.AlternateLba != diskLastLba)
+                            throw new InvalidDataException(
+                                $"{xmlName}: the package GPT describes a disk ending at LBA " +
+                                $"{packageGpt.Primary.Header.AlternateLba}, but the live backup GPT ends at " +
+                                $"LBA {diskLastLba}. Refusing to flash.");
+                    }
+                    continue;
+                }
+
+                var partition = table.Partitions.FirstOrDefault(p =>
+                    p.Name.Equals(label, StringComparison.OrdinalIgnoreCase));
+                if (partition is null)
+                    throw new InvalidOperationException(
+                        $"Package partition '{label}' does not exist on LUN {table.Lun}. Refusing to flash.");
+                if (program.Start != partition.StartSector || program.Count != partition.SectorCount)
+                    throw new InvalidOperationException(
+                        $"Package partition '{label}' targets LUN {table.Lun} sectors " +
+                        $"{program.Start}..{program.Start + program.Count - 1}, but the live GPT has " +
+                        $"{partition.StartSector}..{partition.EndSector}. Refusing to flash.");
+
+                if (packageGpt is not null)
+                {
+                    var packagePartition = packageGpt.Primary.Partitions.FirstOrDefault(p =>
+                        p.Name.Equals(label, StringComparison.OrdinalIgnoreCase));
+                    if (packagePartition is null)
+                        throw new InvalidDataException(
+                            $"{xmlName}: partition '{label}' is not declared in the package GPT that this " +
+                            $"same package writes to LUN {table.Lun}. Refusing to flash.");
+                    if (program.Start != packagePartition.FirstLba
+                        || program.Count != packagePartition.SectorCount)
+                        throw new InvalidDataException(
+                            $"{xmlName}: partition '{label}' targets sectors " +
+                            $"{program.Start}..{program.Start + program.Count - 1}, but the package GPT " +
+                            $"declares {packagePartition.FirstLba}..{packagePartition.LastLba}. Refusing to flash.");
+                }
+            }
         }
     }
 
-    private IEnumerable<ProgramTarget> EnumeratePrograms()
+    private void ValidateGptPrograms(FlashXmlFile file, IReadOnlyList<ProgramTarget> programs,
+        PartitionTable table, string normalizedMemory, ulong primarySectors, int sectorSize)
+    {
+        var xmlName = Path.GetFileName(file.Path);
+        ProgramTarget? primary = null;
+        ProgramTarget? backup = null;
+        foreach (var program in programs)
+        {
+            if (program.Label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase))
+            {
+                if (primary is not null)
+                    throw new InvalidDataException($"{xmlName}: duplicate PrimaryGPT programs.");
+                primary = program;
+            }
+            else if (program.Label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase))
+            {
+                if (backup is not null)
+                    throw new InvalidDataException($"{xmlName}: duplicate BackupGPT programs.");
+                backup = program;
+            }
+        }
+
+        if (primary is null && backup is null) return;
+        if (primary is null || backup is null)
+            throw new InvalidDataException(
+                $"{xmlName}: a GPT update must provide both PrimaryGPT and BackupGPT images. " +
+                "Refusing to write only one half of the partition table.");
+
+        if (primary.SymbolicStart || primary.Start != 0 || primary.Count != primarySectors)
+            throw new InvalidOperationException(
+                $"{xmlName}: PrimaryGPT on LUN {table.Lun} must target start 0 with {primarySectors} sectors " +
+                $"(found symbolic={primary.SymbolicStart}, start={primary.Start}, count={primary.Count}).");
+        if (!backup.SymbolicStart)
+            throw new InvalidOperationException(
+                $"{xmlName}: BackupGPT on LUN {table.Lun} must use the NUM_DISK_SECTORS-N. address form.");
+        if (backup.Count == 0 || backup.Start == 0)
+            throw new InvalidOperationException(
+                $"{xmlName}: BackupGPT on LUN {table.Lun} has a zero sector offset or count.");
+        if (backup.Start != backup.Count || backup.Count != table.BackupGptSectors)
+            throw new InvalidOperationException(
+                $"{xmlName}: BackupGPT on LUN {table.Lun} uses NUM_DISK_SECTORS-{backup.Start}. with count " +
+                $"{backup.Count}, but the last {table.BackupGptSectors} sectors are the only valid backup GPT " +
+                "location. Refusing to flash.");
+
+        ValidateGptImageLength(primary, primarySectors, sectorSize, table, isPrimary: true);
+        ValidateGptImageLength(backup, table.BackupGptSectors, sectorSize, table, isPrimary: false);
+    }
+
+    private void ValidateGptImageLength(ProgramTarget program, ulong expectedSectors, int sectorSize,
+        PartitionTable table, bool isPrimary)
+    {
+        var full = ResolveImagePath(program.File, program.Name);
+        var expected = checked((long)expectedSectors * sectorSize);
+        var info = new FileInfo(full);
+        if (info.Length != expected)
+            throw new InvalidDataException(
+                $"{Path.GetFileName(program.File.Path)}: {program.Name} is {info.Length} bytes, but " +
+                $"{program.Label} on LUN {table.Lun} requires exactly {expected} bytes " +
+                $"({expectedSectors} sectors x {sectorSize}). Refusing to flash.");
+    }
+
+    private PackageGpt? LoadPackageGpt(FlashXmlFile file, IReadOnlyList<ProgramTarget> programs, int sectorSize)
+    {
+        var xmlName = Path.GetFileName(file.Path);
+        var primaryPrograms = programs
+            .Where(p => p.Label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase)).ToList();
+        var backupPrograms = programs
+            .Where(p => p.Label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (primaryPrograms.Count == 0 && backupPrograms.Count == 0) return null;
+        if (primaryPrograms.Count != 1 || backupPrograms.Count != 1)
+            throw new InvalidDataException(
+                $"{xmlName}: the package must contain exactly one PrimaryGPT and one BackupGPT image.");
+        var primaryPath = ResolveImagePath(file, primaryPrograms[0].Name);
+        var backupPath = ResolveImagePath(file, backupPrograms[0].Name);
+        var primary = ReadGptImage(primaryPath, sectorSize, isPrimary: true, xmlName);
+        var backup = ReadGptImage(backupPath, sectorSize, isPrimary: false, xmlName);
+        ValidateGptPair(primary, backup, xmlName);
+        return new PackageGpt(primary, backup);
+    }
+
+    internal static GptImage ReadGptImage(string path, int sectorSize, bool isPrimary, string xmlName)
+    {
+        var fileName = Path.GetFileName(path);
+        byte[] data;
+        try
+        {
+            data = File.ReadAllBytes(path);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidDataException($"{xmlName}: could not read GPT image {fileName}: {ex.Message}", ex);
+        }
+
+        var expectedHeader = isPrimary ? sectorSize : data.Length - sectorSize;
+        if (data.Length < sectorSize * 2 || expectedHeader < 0)
+            throw new InvalidDataException($"{fileName} is too short to be a GPT image.");
+        var headerOffset = GptParser.FindHeaderOffset(data, sectorSize);
+        if (headerOffset != expectedHeader)
+            throw new InvalidDataException(
+                $"{fileName} is not a complete {(isPrimary ? "primary" : "backup")} GPT image: " +
+                $"the header was found at byte {headerOffset}, expected {expectedHeader}.");
+
+        var validation = GptParser.ValidateCrc(data, sectorSize);
+        if (!validation.HeaderCrcValid)
+            throw new InvalidDataException($"{fileName}: GPT header CRC is invalid.");
+        if (!validation.EntriesValid)
+            throw new InvalidDataException($"{fileName}: GPT partition entry CRC is invalid.");
+
+        List<GptPartition> partitions;
+        try
+        {
+            partitions = GptParser.ParseValidated(data, sectorSize);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new InvalidDataException($"{fileName} is not a valid GPT image: {ex.Message}", ex);
+        }
+
+        var headerSize = BitConverter.ToUInt32(data, headerOffset + 12);
+        if (headerSize < 92 || headerSize > sectorSize || headerOffset + headerSize > data.Length)
+            throw new InvalidDataException($"{fileName}: unsupported GPT header size.");
+        var header = new GptHeader(
+            BitConverter.ToUInt64(data, headerOffset + 24),
+            BitConverter.ToUInt64(data, headerOffset + 32),
+            BitConverter.ToUInt64(data, headerOffset + 40),
+            BitConverter.ToUInt64(data, headerOffset + 48),
+            new Guid(data.AsSpan(headerOffset + 56, 16)),
+            BitConverter.ToUInt64(data, headerOffset + 72),
+            BitConverter.ToUInt32(data, headerOffset + 80),
+            BitConverter.ToUInt32(data, headerOffset + 84));
+        return new GptImage(header, partitions);
+    }
+
+    internal static void ValidateGptPair(GptImage primary, GptImage backup, string xmlName)
+    {
+        var p = primary.Header;
+        var b = backup.Header;
+        if (p.DiskGuid != b.DiskGuid)
+            throw new InvalidDataException(
+                $"{xmlName}: PrimaryGPT and BackupGPT carry different disk GUIDs.");
+        if (p.EntryCount != b.EntryCount || p.EntrySize != b.EntrySize
+            || p.FirstUsable != b.FirstUsable || p.LastUsable != b.LastUsable)
+            throw new InvalidDataException(
+                $"{xmlName}: PrimaryGPT and BackupGPT describe different partition layouts.");
+        if (p.CurrentLba != 1 || b.AlternateLba != 1 || p.AlternateLba != b.CurrentLba)
+            throw new InvalidDataException(
+                $"{xmlName}: PrimaryGPT and BackupGPT headers are not a primary/backup pair of one disk.");
+        if (primary.Partitions.Count != backup.Partitions.Count)
+            throw new InvalidDataException(
+                $"{xmlName}: PrimaryGPT and BackupGPT contain a different number of partitions.");
+        for (var i = 0; i < primary.Partitions.Count; i++)
+        {
+            var left = primary.Partitions[i];
+            var right = backup.Partitions[i];
+            if (left.Index != right.Index
+                || !left.Name.Equals(right.Name, StringComparison.Ordinal)
+                || left.TypeGuid != right.TypeGuid
+                || left.UniqueGuid != right.UniqueGuid
+                || left.FirstLba != right.FirstLba
+                || left.LastLba != right.LastLba
+                || left.Attributes != right.Attributes)
+                throw new InvalidDataException(
+                    $"{xmlName}: PrimaryGPT and BackupGPT disagree at partition '{left.Name}' " +
+                    $"(index {left.Index}). Refusing to flash an inconsistent partition table.");
+        }
+    }
+
+    private IEnumerable<ProgramTarget> EnumeratePrograms(FlashXmlFile? only = null)
     {
         foreach (var file in Files)
         {
+            if (only is not null && !ReferenceEquals(only, file)) continue;
             var document = Load(file.Path);
             foreach (var program in document.Descendants("program"))
             {
@@ -198,6 +393,10 @@ public sealed class FlashXmlPlan
                     throw new InvalidOperationException(
                         $"{Path.GetFileName(file.Path)}: <program filename=\"{name}\"> has no label.");
                 var symbolic = TryReadSymbolicStart(startText, out var symbolicOffset);
+                if (symbolic && !label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(
+                        $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> uses a symbolic " +
+                        "start_sector, but only BackupGPT may use NUM_DISK_SECTORS-N.");
                 if (!symbolic
                     && (!ulong.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)))
                     throw new InvalidOperationException(
@@ -212,16 +411,13 @@ public sealed class FlashXmlPlan
         }
     }
 
-    private string ResolveImagePath(FlashXmlFile file, string name)
+    internal string ResolveImagePath(FlashXmlFile file, string name)
     {
         if (Path.IsPathRooted(name))
             throw new InvalidDataException(
                 $"{Path.GetFileName(file.Path)} uses an absolute image path: {name}");
         var full = Path.GetFullPath(Path.Combine(Folder, name));
-        var root = Path.TrimEndingDirectorySeparator(Folder) + Path.DirectorySeparatorChar;
-        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException(
-                $"{Path.GetFileName(file.Path)} refers to a file outside the firmware folder: {name}");
+        EnsureInsideFirmware(Path.GetFileName(file.Path), name, full);
         if (!File.Exists(full))
             throw new FileNotFoundException(
                 $"{Path.GetFileName(file.Path)} requires {name}, but the file is missing.", full);
@@ -231,10 +427,60 @@ public sealed class FlashXmlPlan
     private string ResolveRelative(string relative)
     {
         var full = Path.GetFullPath(Path.Combine(Folder, relative));
-        var root = Path.TrimEndingDirectorySeparator(Folder) + Path.DirectorySeparatorChar;
-        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("A preflight path escapes the firmware folder: " + relative);
+        EnsureInsideFirmware("A preflight path", relative, full);
         return full;
+    }
+
+    /// <summary>
+    /// Rejects lexical escapes and every symlink/junction/reparse point that resolves
+    /// outside the firmware package, including links on intermediate segments.
+    /// </summary>
+    private void EnsureInsideFirmware(string source, string name, string full)
+    {
+        var root = ResolveRealPath(Folder);
+        var real = ResolveRealPath(full);
+        var prefix = Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar;
+        if (!real.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                $"{source} refers to a file outside the firmware folder " +
+                $"(a path or symlink escapes the package): {name}");
+    }
+
+    private static string ResolveRealPath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root)) return full;
+        var current = root;
+        foreach (var segment in full[root.Length..].Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(current, segment);
+            FileSystemInfo info = Directory.Exists(candidate)
+                ? new DirectoryInfo(candidate)
+                : new FileInfo(candidate);
+            if (!info.Exists)
+            {
+                current = candidate;
+                continue;
+            }
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                var target = info.ResolveLinkTarget(returnFinalTarget: true)
+                             ?? throw new InvalidDataException(
+                                 $"Cannot resolve reparse point '{candidate}'. Refusing to use it.");
+                var targetFull = Path.IsPathRooted(target.FullName)
+                    ? target.FullName
+                    : Path.Combine(Path.GetDirectoryName(candidate) ?? current, target.FullName);
+                current = Path.GetFullPath(targetFull);
+            }
+            else
+            {
+                current = candidate;
+            }
+        }
+        return current;
     }
 
     private string Relative(string full) =>
@@ -247,7 +493,7 @@ public sealed class FlashXmlPlan
         return Convert.ToHexString(await SHA256.HashDataAsync(stream, ct));
     }
 
-    private static bool TryReadSymbolicStart(string text, out ulong offset)
+    internal static bool TryReadSymbolicStart(string text, out ulong offset)
     {
         offset = 0;
         var match = Regex.Match(text, @"^\s*NUM_DISK_SECTORS\s*-\s*(\d+)\s*\.?\s*$",
@@ -275,6 +521,20 @@ public sealed class FlashXmlPlan
         ulong Count,
         bool SymbolicStart,
         int SectorSize);
+
+    internal sealed record GptHeader(
+        ulong CurrentLba,
+        ulong AlternateLba,
+        ulong FirstUsable,
+        ulong LastUsable,
+        Guid DiskGuid,
+        ulong EntryLba,
+        uint EntryCount,
+        uint EntrySize);
+
+    internal sealed record GptImage(GptHeader Header, IReadOnlyList<GptPartition> Partitions);
+
+    private sealed record PackageGpt(GptImage Primary, GptImage Backup);
 }
 
 public static partial class FlashXmlPlanner
@@ -341,7 +601,7 @@ public static partial class FlashXmlPlanner
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
             .ToList());
 
-        ValidateFiles(plan);
+        ValidateFiles(plan, memory);
         return plan;
     }
 
@@ -361,17 +621,27 @@ public static partial class FlashXmlPlanner
             .Any(f => RawProgramRegex().Match(Path.GetFileName(f)) is { Success: true } match
                       && match.Groups[1].Value == "0");
 
-    private static void ValidateFiles(FlashXmlPlan plan)
+    private static void ValidateFiles(FlashXmlPlan plan, string memory)
     {
-        var root = Path.TrimEndingDirectorySeparator(plan.Folder) + Path.DirectorySeparatorChar;
+        var normalized = EdlStorage.Normalize(memory);
+        var knownStorage = normalized is EdlStorage.Ufs or EdlStorage.Emmc;
+        var expectedPrimary = normalized == EdlStorage.Emmc ? 34ul : 6ul;
+        var expectedBackup = normalized == EdlStorage.Emmc ? 33ul : 5ul;
+
         foreach (var file in plan.Files)
         {
+            var xmlName = Path.GetFileName(file.Path);
             var document = FlashXmlPlan.Load(file.Path);
             if (document.Descendants("erase").Any())
                 throw new InvalidOperationException(
-                    $"{Path.GetFileName(file.Path)} contains an <erase> element. Refusing to flash because it can wipe the GPT.");
+                    $"{xmlName} contains an <erase> element. Refusing to flash because it can wipe the GPT.");
 
             var ranges = new Dictionary<int, List<(ulong Start, ulong End, string Label)>>();
+            FlashXmlPlan.GptImage? primaryGpt = null;
+            FlashXmlPlan.GptImage? backupGpt = null;
+            string? primaryImage = null;
+            string? backupImage = null;
+
             foreach (var program in document.Descendants("program"))
             {
                 var name = (string?)program.Attribute("filename");
@@ -383,75 +653,145 @@ public static partial class FlashXmlPlanner
                     && string.IsNullOrWhiteSpace(countText)) continue;
                 if (string.IsNullOrWhiteSpace(name))
                     throw new InvalidOperationException(
-                        $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has no filename.");
+                        $"{xmlName}: <program label=\"{label}\"> has no filename.");
 
+                var isPrimaryGpt = label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase);
                 var isBackupGpt = label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase);
-                var symbolicStart = startText is not null
-                    && Regex.IsMatch(startText, @"^\s*NUM_DISK_SECTORS\s*-\s*\d+\s*\.?\s*$",
-                        RegexOptions.CultureInvariant);
-                if (!symbolicStart
-                    && (!ulong.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)))
+                var symbolicStart = FlashXmlPlan.TryReadSymbolicStart(startText ?? "", out var symbolicOffset);
+                ulong start;
+                if (symbolicStart)
+                    start = symbolicOffset;
+                else if (!ulong.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                             out start))
                     throw new InvalidOperationException(
-                        $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has an invalid start_sector.");
+                        $"{xmlName}: <program label=\"{label}\"> has an invalid start_sector.");
                 if (!ulong.TryParse(countText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var count))
                     throw new InvalidOperationException(
-                        $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has an invalid num_partition_sectors.");
+                        $"{xmlName}: <program label=\"{label}\"> has an invalid num_partition_sectors.");
+                if (count == 0)
+                    throw new InvalidOperationException(
+                        $"{xmlName}: <program label=\"{label}\"> has a zero num_partition_sectors.");
+
                 var lun = file.Index;
                 if (!string.IsNullOrWhiteSpace(lunText)
                     && (!int.TryParse(lunText, NumberStyles.Integer, CultureInfo.InvariantCulture, out lun)
                         || lun < 0 || lun > 5))
                     throw new InvalidOperationException(
-                        $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has an invalid physical_partition_number.");
+                        $"{xmlName}: <program label=\"{label}\"> has an invalid physical_partition_number.");
                 if (lun != file.Index)
                     throw new InvalidOperationException(
-                        $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> belongs to LUN {lun}, " +
+                        $"{xmlName}: <program label=\"{label}\"> belongs to LUN {lun}, " +
                         $"but the file is rawprogram{file.Index}.xml.");
-
-                var full = Path.GetFullPath(Path.Combine(plan.Folder, name));
-                if (Path.IsPathRooted(name) || !full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                if (normalized == EdlStorage.Emmc && file.Index != 0)
                     throw new InvalidOperationException(
-                        $"{Path.GetFileName(file.Path)} refers to a file outside the firmware folder: {name}");
-                if (!File.Exists(full))
-                    throw new FileNotFoundException(
-                        $"{Path.GetFileName(file.Path)} requires {name}, but the file is missing.", full);
+                        $"{xmlName}: eMMC has a single GPT LUN 0, but this file targets LUN {file.Index}.");
 
+                var full = plan.ResolveImagePath(file, name);
+                var info = new FileInfo(full);
+                if (info.Length == 0)
+                    throw new InvalidDataException(
+                        $"{xmlName}: {name} is an empty image. Refusing to flash.");
                 var sectorSize = ExpectedSectorSize(program, file.Path);
-                if (count > 0 && !symbolicStart)
+                if (knownStorage && sectorSize != EdlStorage.SectorSize(normalized))
+                    throw new InvalidOperationException(
+                        $"{xmlName}: SECTOR_SIZE_IN_BYTES is {sectorSize}, but {normalized} requires " +
+                        $"{EdlStorage.SectorSize(normalized)}.");
+
+                if (isPrimaryGpt)
                 {
-                    if (!ulong.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var start))
+                    if (symbolicStart)
                         throw new InvalidOperationException(
-                            $"{Path.GetFileName(file.Path)}: <program label=\"{label}\"> has an invalid start_sector.");
-                    if (start > ulong.MaxValue - count)
+                            $"{xmlName}: PrimaryGPT cannot use a symbolic start_sector.");
+                    if (start != 0)
                         throw new InvalidOperationException(
-                            $"{Path.GetFileName(file.Path)}: '{label}' sector range overflows.");
-                    if (!ranges.TryGetValue(lun, out var list))
-                    {
-                        list = [];
-                        ranges[lun] = list;
-                    }
-                    list.Add((start, start + count, label));
+                            $"{xmlName}: PrimaryGPT must target start sector 0.");
+                    if (knownStorage && count != expectedPrimary)
+                        throw new InvalidOperationException(
+                            $"{xmlName}: PrimaryGPT has {count} sectors, but {normalized} requires " +
+                            $"{expectedPrimary}.");
+                    if (primaryGpt is not null)
+                        throw new InvalidDataException($"{xmlName}: duplicate PrimaryGPT programs.");
+                    ValidateDeclaredGptSize(xmlName, name, info, count, sectorSize, label,
+                        isPrimary: true);
+                    primaryImage = name;
+                    primaryGpt = FlashXmlPlan.ReadGptImage(full, sectorSize, isPrimary: true, xmlName);
+                    continue;
                 }
 
-                if (!isBackupGpt && !label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase))
+                if (isBackupGpt)
                 {
-                    var capacity = checked((long)count * sectorSize);
-                    var fileSize = new FileInfo(full).Length;
-                    if (EdlService.IsSparse(full))
-                    {
-                        var expanded = SparseImage.GetExpandedSize(full);
-                        if (expanded > capacity)
-                            throw new InvalidOperationException(
-                                $"{Path.GetFileName(file.Path)}: {name} expands to {expanded} bytes, larger than " +
-                                $"the {capacity}-byte range for '{label}'.");
-                    }
-                    else if (fileSize > capacity)
-                    {
+                    if (!symbolicStart)
                         throw new InvalidOperationException(
-                            $"{Path.GetFileName(file.Path)}: {name} is {fileSize} bytes, larger than " +
+                            $"{xmlName}: BackupGPT must use the NUM_DISK_SECTORS-N. address form.");
+                    if (symbolicOffset == 0)
+                        throw new InvalidOperationException(
+                            $"{xmlName}: BackupGPT has a zero NUM_DISK_SECTORS offset.");
+                    if (symbolicOffset != count)
+                        throw new InvalidOperationException(
+                            $"{xmlName}: BackupGPT uses NUM_DISK_SECTORS-{symbolicOffset}. with count " +
+                            $"{count}; the offset must equal the number of backup sectors.");
+                    if (knownStorage && count != expectedBackup)
+                        throw new InvalidOperationException(
+                            $"{xmlName}: BackupGPT has {count} sectors, but {normalized} requires " +
+                            $"{expectedBackup}.");
+                    if (backupGpt is not null)
+                        throw new InvalidDataException($"{xmlName}: duplicate BackupGPT programs.");
+                    ValidateDeclaredGptSize(xmlName, name, info, count, sectorSize, label,
+                        isPrimary: false);
+                    backupImage = name;
+                    backupGpt = FlashXmlPlan.ReadGptImage(full, sectorSize, isPrimary: false, xmlName);
+                    continue;
+                }
+
+                if (symbolicStart)
+                    throw new InvalidOperationException(
+                        $"{xmlName}: <program label=\"{label}\"> uses a symbolic start_sector, " +
+                        "but only BackupGPT may use NUM_DISK_SECTORS-N.");
+                if (start > ulong.MaxValue - count)
+                    throw new InvalidOperationException(
+                        $"{xmlName}: '{label}' sector range overflows.");
+                if (!ranges.TryGetValue(lun, out var list))
+                {
+                    list = [];
+                    ranges[lun] = list;
+                }
+                list.Add((start, start + count, label));
+
+                long capacity;
+                try
+                {
+                    capacity = checked((long)count * sectorSize);
+                }
+                catch (OverflowException ex)
+                {
+                    throw new InvalidOperationException(
+                        $"{xmlName}: '{label}' sector count overflows.", ex);
+                }
+                if (EdlService.IsSparse(full))
+                {
+                    var expanded = SparseImage.GetExpandedSize(full);
+                    if (expanded <= 0)
+                        throw new InvalidDataException(
+                            $"{xmlName}: {name} expands to an empty sparse image.");
+                    if (expanded > capacity)
+                        throw new InvalidOperationException(
+                            $"{xmlName}: {name} expands to {expanded} bytes, larger than " +
                             $"the {capacity}-byte range for '{label}'.");
-                    }
+                }
+                else if (info.Length > capacity)
+                {
+                    throw new InvalidOperationException(
+                        $"{xmlName}: {name} is {info.Length} bytes, larger than " +
+                        $"the {capacity}-byte range for '{label}'.");
                 }
             }
+
+            if ((primaryGpt is null) != (backupGpt is null))
+                throw new InvalidDataException(
+                    $"{xmlName}: a GPT update must provide both PrimaryGPT and BackupGPT images " +
+                    $"(missing {(primaryGpt is null ? primaryImage ?? "PrimaryGPT" : backupImage ?? "BackupGPT")}).");
+            if (primaryGpt is not null && backupGpt is not null)
+                FlashXmlPlan.ValidateGptPair(primaryGpt, backupGpt, xmlName);
 
             foreach (var (lun, list) in ranges)
             {
@@ -460,11 +800,29 @@ public static partial class FlashXmlPlanner
                 {
                     if (list[i].Start < list[i - 1].End)
                         throw new InvalidOperationException(
-                            $"{Path.GetFileName(file.Path)}: overlapping ranges on LUN {lun}: " +
+                            $"{xmlName}: overlapping ranges on LUN {lun}: " +
                             $"'{list[i - 1].Label}' and '{list[i].Label}'.");
                 }
             }
         }
+    }
+
+    private static void ValidateDeclaredGptSize(string xmlName, string name, FileInfo info,
+        ulong count, int sectorSize, string label, bool isPrimary)
+    {
+        long expected;
+        try
+        {
+            expected = checked((long)count * sectorSize);
+        }
+        catch (OverflowException ex)
+        {
+            throw new InvalidOperationException($"{xmlName}: {label} size overflows.", ex);
+        }
+        if (info.Length != expected)
+            throw new InvalidDataException(
+                $"{xmlName}: {name} is {info.Length} bytes, but {label} requires exactly {expected} bytes " +
+                $"({count} sectors x {sectorSize}). Refusing to flash.");
     }
 
     internal static int ExpectedSectorSize(XElement program, string xmlPath)

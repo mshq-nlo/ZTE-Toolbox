@@ -6,6 +6,44 @@ using ZteToolbox.Models;
 
 namespace ZteToolbox.Services;
 
+public sealed class PnpDeviceNode
+{
+    public string InstanceId { get; init; } = "";
+    public uint DevInst { get; init; }
+    public uint ParentDevInst { get; init; }
+    public string ParentInstanceId { get; init; } = "";
+    public Guid ContainerId { get; init; }
+    public string HardwareIds { get; init; } = "";
+    public string FriendlyName { get; init; } = "";
+    public string Description { get; init; } = "";
+    public string Service { get; init; } = "";
+    public string PortName { get; init; } = "";
+}
+
+public sealed class PnpComPort
+{
+    public string PortName { get; init; } = "";
+    public string InstanceId { get; init; } = "";
+    public uint DevInst { get; init; }
+    public uint ParentDevInst { get; init; }
+    public string ParentInstanceId { get; init; } = "";
+    public Guid ContainerId { get; init; }
+    public string FriendlyName { get; init; } = "";
+    public string Source { get; init; } = "";
+}
+
+public sealed class PnpPortResolution
+{
+    public PortInfo Port { get; init; } = new();
+    public string HardwareId { get; init; } = "";
+    public string InstanceId { get; init; } = "";
+    public string ContainerId { get; init; } = "";
+    public string FriendlyName { get; init; } = "";
+    public string MappingSource { get; init; } = "";
+    public string PortSource { get; init; } = "";
+    public bool AmbiguousCom { get; init; }
+}
+
 public sealed partial class DeviceDetector
 {
     private readonly IProcessRunner _process;
@@ -742,93 +780,25 @@ echo __ZTE_END__
 
     public IReadOnlyList<PortInfo> GetPorts()
     {
-        var ports = new List<PortInfo>();
-        var seenInstances = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenCom = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
+        var devices = new List<PnpDeviceNode>();
+        var comPorts = new List<PnpComPort>();
         try
         {
-            // DIGCF_ALLCLASSES is required: the 9008 QDLoader interface is not always
-            // registered under the Ports class GUID, so a Ports-only enumeration misses it.
-            var set = SetupDiGetClassDevs(IntPtr.Zero, null, IntPtr.Zero, DIGCF_PRESENT | DIGCF_ALLCLASSES);
-            if (set == InvalidHandleValue)
-            {
-                _log.Trace("ports", "SetupDiGetClassDevs failed: Win32 error " + Marshal.GetLastWin32Error());
-            }
-            else
-            {
-                try
-                {
-                    for (uint index = 0; ; index++)
-                    {
-                        var data = new SP_DEVINFO_DATA { cbSize = (uint)Marshal.SizeOf<SP_DEVINFO_DATA>() };
-                        if (!SetupDiEnumDeviceInfo(set, index, ref data))
-                        {
-                            var error = Marshal.GetLastWin32Error();
-                            if (error != ERROR_NO_MORE_ITEMS)
-                                _log.Trace("ports", "SetupDiEnumDeviceInfo stopped: Win32 error " + error);
-                            break;
-                        }
-
-                        var friendly = GetProperty(set, ref data, SPDRP_FRIENDLYNAME);
-                        var desc = GetProperty(set, ref data, SPDRP_DEVICEDESC);
-                        var hardware = GetProperty(set, ref data, SPDRP_HARDWAREID);
-                        var instance = GetInstanceId(set, ref data);
-                        if (string.IsNullOrWhiteSpace(friendly) && string.IsNullOrWhiteSpace(desc)
-                            && string.IsNullOrWhiteSpace(instance))
-                            continue;
-
-                        var text = !string.IsNullOrWhiteSpace(friendly) ? friendly : desc;
-                        var haystack = string.Join(" ", text, hardware, instance);
-                        var qualcomm = haystack.Contains("VID_05C6", StringComparison.OrdinalIgnoreCase)
-                                       || haystack.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase);
-                        if (!qualcomm) continue;
-
-                        var match = ComPortRegex().Match(text);
-                        var comName = match.Success ? match.Value.ToUpperInvariant() : "";
-                        var edl = haystack.Contains("PID_9008", StringComparison.OrdinalIgnoreCase)
-                                  || haystack.Contains("9008", StringComparison.OrdinalIgnoreCase)
-                                  || haystack.Contains("QDLoader", StringComparison.OrdinalIgnoreCase);
-                        var diag = !edl
-                                   && (haystack.Contains("PID_901D", StringComparison.OrdinalIgnoreCase)
-                                       || text.Contains("Diag", StringComparison.OrdinalIgnoreCase)
-                                       || text.Contains("Diagnostic", StringComparison.OrdinalIgnoreCase));
-                        if (!edl && !diag) continue;
-
-                        var key = comName.Length > 0 ? "com:" + comName : "instance:" + instance;
-                        if (!seenInstances.Add(key)) continue;
-                        if (comName.Length > 0) seenCom.Add(comName);
-
-                        var port = new PortInfo
-                        {
-                            // Never pretend a USB-only 9008 interface is a COM port: the
-                            // firehose tools need a real serial transport.
-                            Name = comName.Length > 0 ? comName : (edl ? "USB 9008" : "USB Diag"),
-                            Description = string.IsNullOrWhiteSpace(text) ? instance : text,
-                            InstanceId = instance,
-                            IsQualcomm = true,
-                            IsEdl = edl,
-                            IsDiag = diag,
-                            HasComPort = comName.Length > 0
-                        };
-                        ports.Add(port);
-                        _log.Trace("ports",
-                            $"PnP {instance} '{port.Description}' => {(edl ? "EDL" : "Diag")}, " +
-                            (port.HasComPort ? port.Name : "no COM transport"));
-                    }
-                }
-                finally
-                {
-                    SetupDiDestroyDeviceInfoList(set);
-                }
-            }
+            EnumeratePnpDevices(devices, comPorts, message => _log.Trace("ports", message));
         }
         catch (Exception ex)
         {
             _log.Trace("ports", "SetupAPI enumeration failed: " + ex.Message);
         }
 
-        // Fallback: expose remaining COM ports from the registry as unclassified ports.
+        var ports = ResolvePnpPorts(devices, comPorts, message => _log.Trace("ports", message))
+            .Select(resolution => resolution.Port)
+            .ToList();
+
+        var seenCom = new HashSet<string>(
+            ports.Where(port => port.HasComPort).Select(port => port.Name),
+            StringComparer.OrdinalIgnoreCase);
+
         try
         {
             using var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DEVICEMAP\SERIALCOMM");
@@ -851,9 +821,261 @@ echo __ZTE_END__
         catch { }
 
         return ports
-            .OrderBy(p => p.IsEdl ? 0 : p.IsDiag ? 1 : 2)
-            .ThenBy(p => p.Number)
+            .OrderBy(port => port.IsEdl ? 0 : port.IsDiag ? 1 : 2)
+            .ThenBy(port => port.Number)
             .ToList();
+    }
+
+    private static void EnumeratePnpDevices(List<PnpDeviceNode> devices, List<PnpComPort> comPorts,
+        Action<string> log)
+    {
+        var set = SetupDiGetClassDevs(IntPtr.Zero, null, IntPtr.Zero, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (set == InvalidHandleValue)
+        {
+            log("SetupDiGetClassDevs failed: Win32 error " + Marshal.GetLastWin32Error());
+            return;
+        }
+
+        try
+        {
+            for (uint index = 0; ; index++)
+            {
+                var data = new SP_DEVINFO_DATA { cbSize = (uint)Marshal.SizeOf<SP_DEVINFO_DATA>() };
+                if (!SetupDiEnumDeviceInfo(set, index, ref data))
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    if (error != ERROR_NO_MORE_ITEMS)
+                        log("SetupDiEnumDeviceInfo stopped: Win32 error " + error);
+                    break;
+                }
+
+                var friendly = GetProperty(set, ref data, SPDRP_FRIENDLYNAME);
+                var description = GetProperty(set, ref data, SPDRP_DEVICEDESC);
+                var hardware = GetProperty(set, ref data, SPDRP_HARDWAREID);
+                var service = GetProperty(set, ref data, SPDRP_SERVICE);
+                var instance = GetInstanceId(set, ref data);
+                if (string.IsNullOrWhiteSpace(friendly) && string.IsNullOrWhiteSpace(description)
+                    && string.IsNullOrWhiteSpace(instance))
+                    continue;
+
+                var parent = GetParentDevInst(data.DevInst);
+                var node = new PnpDeviceNode
+                {
+                    InstanceId = instance,
+                    DevInst = data.DevInst,
+                    ParentDevInst = parent,
+                    ParentInstanceId = GetInstanceId(parent),
+                    ContainerId = GetContainerId(set, ref data),
+                    HardwareIds = hardware,
+                    FriendlyName = friendly,
+                    Description = description,
+                    Service = service,
+                    PortName = GetPortName(set, ref data)
+                };
+                devices.Add(node);
+
+                var directPort = ComPortRegex().Match(node.PortName);
+                if (directPort.Success)
+                {
+                    comPorts.Add(CreateComCandidate(node, directPort.Value.ToUpperInvariant(), "devkey-port-name"));
+                    continue;
+                }
+
+                var friendlyPort = ComPortRegex().Match(friendly);
+                if (friendlyPort.Success)
+                    comPorts.Add(CreateComCandidate(node, friendlyPort.Value.ToUpperInvariant(), "friendly-name"));
+            }
+        }
+        finally
+        {
+            SetupDiDestroyDeviceInfoList(set);
+        }
+    }
+
+    public static IReadOnlyList<PnpPortResolution> ResolvePnpPorts(
+        IReadOnlyList<PnpDeviceNode> devices,
+        IReadOnlyList<PnpComPort> comPorts,
+        Action<string>? log = null)
+    {
+        var results = new List<PnpPortResolution>();
+        var parents = new Dictionary<uint, uint>();
+        foreach (var device in devices) parents[device.DevInst] = device.ParentDevInst;
+        foreach (var port in comPorts) parents[port.DevInst] = port.ParentDevInst;
+
+        var candidates = new List<PnpComPort>();
+        var candidateKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddCandidate(PnpComPort candidate)
+        {
+            if (candidateKeys.Add(candidate.DevInst + "|" + candidate.PortName))
+                candidates.Add(candidate);
+        }
+
+        foreach (var port in comPorts) AddCandidate(port);
+        foreach (var device in devices)
+        {
+            var direct = ComPortRegex().Match(device.PortName);
+            if (direct.Success)
+            {
+                AddCandidate(CreateComCandidate(device, direct.Value.ToUpperInvariant(), "devnode-port-property"));
+                continue;
+            }
+            var friendly = ComPortRegex().Match(device.FriendlyName);
+            if (friendly.Success)
+                AddCandidate(CreateComCandidate(device, friendly.Value.ToUpperInvariant(), "friendly-name"));
+        }
+
+        var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenInstances = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var device in devices)
+        {
+            var (qualcomm, edl, diag) = ClassifyPnpDevice(device);
+            if (!qualcomm) continue;
+            var key = string.IsNullOrWhiteSpace(device.InstanceId)
+                ? "devinst:" + device.DevInst
+                : device.InstanceId;
+            if (!seenInstances.Add(key)) continue;
+
+            var available = candidates.Where(candidate => !claimed.Contains(candidate.PortName)).ToList();
+            var (matches, source) = FindComMatches(device, available, parents);
+            var ambiguous = matches.Count > 1;
+            var selected = matches.Count == 1 ? matches[0] : null;
+            if (selected is not null) claimed.Add(selected.PortName);
+
+            var port = new PortInfo
+            {
+                Name = selected?.PortName ?? (edl ? "USB 9008" : "USB Diag"),
+                Description = string.IsNullOrWhiteSpace(device.FriendlyName)
+                    ? (string.IsNullOrWhiteSpace(device.Description) ? device.InstanceId : device.Description)
+                    : device.FriendlyName,
+                InstanceId = device.InstanceId,
+                IsQualcomm = true,
+                IsEdl = edl,
+                IsDiag = diag,
+                HasComPort = selected is not null
+            };
+            var resolution = new PnpPortResolution
+            {
+                Port = port,
+                HardwareId = device.HardwareIds,
+                InstanceId = device.InstanceId,
+                ContainerId = device.ContainerId == Guid.Empty ? "" : device.ContainerId.ToString("D"),
+                FriendlyName = device.FriendlyName,
+                MappingSource = selected is not null ? source : ambiguous ? "ambiguous" : "none",
+                PortSource = selected?.Source ?? "",
+                AmbiguousCom = ambiguous
+            };
+            results.Add(resolution);
+            LogPnpResolution(resolution, matches, log);
+        }
+
+        return results;
+    }
+
+    private static PnpComPort CreateComCandidate(PnpDeviceNode node, string portName, string source) => new()
+    {
+        PortName = portName,
+        InstanceId = node.InstanceId,
+        DevInst = node.DevInst,
+        ParentDevInst = node.ParentDevInst,
+        ParentInstanceId = node.ParentInstanceId,
+        ContainerId = node.ContainerId,
+        FriendlyName = node.FriendlyName,
+        Source = source
+    };
+
+    private static (bool Qualcomm, bool Edl, bool Diag) ClassifyPnpDevice(PnpDeviceNode node)
+    {
+        var hardware = node.HardwareIds;
+        var instance = node.InstanceId;
+        var identity = string.Join(" ", hardware, instance);
+        var labels = string.Join(" ", node.FriendlyName, node.Description, node.Service);
+        var qualcomm = identity.Contains("VID_05C6", StringComparison.OrdinalIgnoreCase)
+                       || hardware.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase)
+                       || instance.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase);
+        if (!qualcomm) return (false, false, false);
+
+        var edl = identity.Contains("PID_9008", StringComparison.OrdinalIgnoreCase)
+                  || hardware.Contains("9008", StringComparison.OrdinalIgnoreCase)
+                  || labels.Contains("9008", StringComparison.OrdinalIgnoreCase)
+                  || labels.Contains("QDLoader", StringComparison.OrdinalIgnoreCase);
+        var diag = !edl
+                   && (identity.Contains("PID_901D", StringComparison.OrdinalIgnoreCase)
+                       || labels.Contains("Diag", StringComparison.OrdinalIgnoreCase)
+                       || labels.Contains("Diagnostic", StringComparison.OrdinalIgnoreCase));
+        return (true, edl, diag);
+    }
+
+    private static (List<PnpComPort> Matches, string Source) FindComMatches(
+        PnpDeviceNode device,
+        List<PnpComPort> available,
+        Dictionary<uint, uint> parents)
+    {
+        var exact = available.Where(candidate => candidate.DevInst == device.DevInst).ToList();
+        if (exact.Count > 0) return (exact, "devnode");
+
+        if (device.ContainerId != Guid.Empty)
+        {
+            var byContainer = available
+                .Where(candidate => candidate.ContainerId == device.ContainerId)
+                .ToList();
+            if (byContainer.Count > 0) return (byContainer, "container-id");
+        }
+
+        var byAncestry = available
+            .Where(candidate => IsAncestorOrDescendant(device.DevInst, candidate.DevInst, parents))
+            .ToList();
+        if (byAncestry.Count > 0) return (byAncestry, "parent-chain");
+
+        if (device.ParentDevInst != 0)
+        {
+            var siblings = available
+                .Where(candidate => candidate.ParentDevInst == device.ParentDevInst
+                    && (string.IsNullOrWhiteSpace(device.ParentInstanceId)
+                        || string.IsNullOrWhiteSpace(candidate.ParentInstanceId)
+                        || device.ParentInstanceId.Equals(candidate.ParentInstanceId,
+                            StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+            if (siblings.Count > 0) return (siblings, "parent-chain");
+        }
+
+        return ([], "none");
+    }
+
+    private static bool IsAncestorOrDescendant(uint left, uint right, Dictionary<uint, uint> parents)
+    {
+        return IsInParentChain(left, right, parents) || IsInParentChain(right, left, parents);
+    }
+
+    private static bool IsInParentChain(uint ancestor, uint descendant, Dictionary<uint, uint> parents)
+    {
+        if (ancestor == 0 || descendant == 0) return false;
+        var current = descendant;
+        for (var depth = 0; depth < 64 && current != 0; depth++)
+        {
+            if (current == ancestor) return true;
+            if (!parents.TryGetValue(current, out var parent)) return false;
+            current = parent;
+        }
+        return false;
+    }
+
+    private static void LogPnpResolution(PnpPortResolution resolution,
+        IReadOnlyList<PnpComPort> matches, Action<string>? log)
+    {
+        if (log is null) return;
+        var friendly = string.IsNullOrWhiteSpace(resolution.FriendlyName)
+            ? "(empty)"
+            : resolution.FriendlyName;
+        var container = string.IsNullOrWhiteSpace(resolution.ContainerId)
+            ? "(none)"
+            : resolution.ContainerId;
+        var outcome = resolution.Port.HasComPort
+            ? $"{resolution.Port.Name} (mapping={resolution.MappingSource}, portSource={resolution.PortSource})"
+            : resolution.AmbiguousCom
+                ? $"no COM (mapping=ambiguous, candidates={string.Join(", ", matches.Select(m => m.PortName))})"
+                : "no COM (USB-only, mapping=none)";
+        log($"PnP {(resolution.Port.IsEdl ? "EDL" : "Diag")} hardware='{resolution.HardwareId}' " +
+            $"instance='{resolution.InstanceId}' container='{container}' friendly='{friendly}' => {outcome}");
     }
 
     private static string GetProperty(IntPtr set, ref SP_DEVINFO_DATA data, uint property)
@@ -874,6 +1096,48 @@ echo __ZTE_END__
         return SetupDiGetDeviceInstanceId(set, ref data, sb, (uint)sb.Capacity, out _) ? sb.ToString() : "";
     }
 
+    private static string GetInstanceId(uint devInst)
+    {
+        if (devInst == 0) return "";
+        var sb = new StringBuilder(512);
+        return CM_Get_Device_ID(devInst, sb, (uint)sb.Capacity, 0) == 0 ? sb.ToString() : "";
+    }
+
+    private static uint GetParentDevInst(uint devInst)
+    {
+        if (devInst == 0) return 0;
+        return CM_Get_Parent(out var parent, devInst, 0) == 0 ? parent : 0;
+    }
+
+    private static Guid GetContainerId(IntPtr set, ref SP_DEVINFO_DATA data)
+    {
+        var key = DeviceContainerIdKey;
+        var buffer = new byte[16];
+        if (!SetupDiGetDeviceProperty(set, ref data, ref key, out var type, buffer,
+                (uint)buffer.Length, out _, 0))
+            return Guid.Empty;
+        return type == DEVPROP_TYPE_GUID ? new Guid(buffer.AsSpan(0, 16)) : Guid.Empty;
+    }
+
+    private static string GetPortName(IntPtr set, ref SP_DEVINFO_DATA data)
+    {
+        var handle = SetupDiOpenDevRegKey(set, ref data, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (handle == IntPtr.Zero || handle == InvalidHandleValue) return "";
+        try
+        {
+            var buffer = new byte[512];
+            var size = (uint)buffer.Length;
+            if (RegQueryValueEx(handle, "PortName", IntPtr.Zero, out var type, buffer, ref size) != 0)
+                return "";
+            if (type != REG_SZ || size < 2) return "";
+            return Encoding.Unicode.GetString(buffer, 0, (int)Math.Min(size, buffer.Length)).TrimEnd('\0');
+        }
+        finally
+        {
+            RegCloseKey(handle);
+        }
+    }
+
     [GeneratedRegex(@"COM\d+", RegexOptions.IgnoreCase)]
     private static partial Regex ComPortRegex();
 
@@ -883,7 +1147,25 @@ echo __ZTE_END__
     private static readonly IntPtr InvalidHandleValue = new(-1);
     private const uint SPDRP_DEVICEDESC = 0x00;
     private const uint SPDRP_HARDWAREID = 0x01;
+    private const uint SPDRP_SERVICE = 0x04;
     private const uint SPDRP_FRIENDLYNAME = 0x0C;
+    private const uint DICS_FLAG_GLOBAL = 0x01;
+    private const uint DIREG_DEV = 0x01;
+    private const uint KEY_READ = 0x20019;
+    private const uint DEVPROP_TYPE_GUID = 0x0000000D;
+    private const uint REG_SZ = 1;
+    private static readonly DEVPROPKEY DeviceContainerIdKey = new()
+    {
+        FormatId = new Guid("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c"),
+        PropertyId = 2
+    };
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DEVPROPKEY
+    {
+        public Guid FormatId;
+        public uint PropertyId;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SP_DEVINFO_DATA
@@ -915,4 +1197,30 @@ echo __ZTE_END__
 
     [DllImport("setupapi.dll", SetLastError = true)]
     private static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetupDiGetDeviceProperty(
+        IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData, ref DEVPROPKEY propertyKey,
+        out uint propertyType, byte[] propertyBuffer, uint propertyBufferSize,
+        out uint requiredSize, uint flags);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    private static extern IntPtr SetupDiOpenDevRegKey(
+        IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData, uint scope,
+        uint hwProfile, uint keyType, uint samDesired);
+
+    [DllImport("cfgmgr32.dll", SetLastError = true)]
+    private static extern int CM_Get_Parent(out uint parentDevInst, uint devInst, uint flags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int CM_Get_Device_ID(
+        uint devInst, StringBuilder buffer, uint bufferLength, uint flags);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int RegQueryValueEx(
+        IntPtr hKey, string valueName, IntPtr reserved, out uint type,
+        byte[] data, ref uint dataSize);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern int RegCloseKey(IntPtr hKey);
 }

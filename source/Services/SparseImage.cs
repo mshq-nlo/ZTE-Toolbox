@@ -3,7 +3,13 @@ using System.IO;
 
 namespace ZteToolbox.Services;
 
-public sealed record SparseImageInfo(int BlockSize, long BlockCount, long ExpandedSize, int ChunkCount);
+public sealed record SparseImageInfo(int BlockSize, long BlockCount, long ExpandedSize, int ChunkCount)
+{
+    public int Crc32ChunkCount { get; init; }
+    public bool Crc32Verified { get; init; }
+    public bool Crc32CoversAllBlocks { get; init; }
+    public bool ContentVerified => Crc32Verified && Crc32CoversAllBlocks;
+}
 
 public static class SparseImage
 {
@@ -12,6 +18,9 @@ public static class SparseImage
     private const ushort Fill = 0xCAC2;
     private const ushort DontCare = 0xCAC3;
     private const ushort Crc32 = 0xCAC4;
+    private const int CopyBufferSize = 64 * 1024;
+
+    private static readonly uint[] Crc32Table = CreateCrc32Table();
 
     public static bool IsSparse(string file)
     {
@@ -32,7 +41,16 @@ public static class SparseImage
 
     public static SparseImageInfo Validate(string file)
     {
-        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var structural = Scan(file, verifyCrc: false);
+        if (structural.Crc32ChunkCount == 0)
+            return structural;
+        return Scan(file, verifyCrc: true);
+    }
+
+    private static SparseImageInfo Scan(string file, bool verifyCrc)
+    {
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read,
+            CopyBufferSize, FileOptions.SequentialScan);
         var length = stream.Length;
         if (length < 28)
             throw new InvalidDataException("Sparse image is shorter than its header.");
@@ -61,13 +79,18 @@ public static class SparseImage
         if (totalBlocks == 0 || totalChunks == 0)
             throw new InvalidDataException("Sparse image has no blocks or chunks.");
 
-        if (fileHeaderSize > 28)
-            SkipExactly(stream, fileHeaderSize - 28, length);
         if (fileHeaderSize > length)
             throw new InvalidDataException("Sparse image header exceeds the file length.");
+        if (fileHeaderSize > 28)
+            SkipExactly(stream, fileHeaderSize - 28, length);
 
         long expectedBlocks = 0;
+        var crc = 0u;
+        var crcChunks = 0;
+        long lastCrcBlock = -1;
         var chunkHeader = new byte[chunkHeaderSize];
+        var copyBuffer = new byte[CopyBufferSize];
+        var valueBuffer = new byte[4];
         for (var index = 0u; index < totalChunks; index++)
         {
             if (stream.Position + chunkHeaderSize > length)
@@ -78,35 +101,56 @@ public static class SparseImage
             var totalSize = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.AsSpan(8));
             if (totalSize < chunkHeaderSize)
                 throw new InvalidDataException($"Sparse chunk {index} has a total size smaller than its header.");
-            if (stream.Position + totalSize - chunkHeaderSize > length)
+            var dataSize = (long)totalSize - chunkHeaderSize;
+            if (stream.Position + dataSize > length)
                 throw new InvalidDataException($"Sparse chunk {index} exceeds the file length.");
-            expectedBlocks += chunkBlocks;
-            if (expectedBlocks > totalBlocks)
-                throw new InvalidDataException("Sparse chunks exceed the declared block count.");
-            var dataSize = totalSize - chunkHeaderSize;
             var expanded = checked((long)chunkBlocks * blockSize);
 
             switch (type)
             {
                 case Raw:
+                    if (chunkBlocks > totalBlocks - expectedBlocks)
+                        throw new InvalidDataException("Sparse chunks exceed the declared block count.");
+                    expectedBlocks += chunkBlocks;
                     if (dataSize != expanded)
                         throw new InvalidDataException(
                             $"Sparse raw chunk {index} has {dataSize} data bytes, expected {expanded}.");
-                    SkipBytes(stream, dataSize, length);
+                    if (verifyCrc)
+                        crc = ReadAndCrc(stream, dataSize, copyBuffer, crc);
+                    else
+                        SkipBytes(stream, dataSize, length);
                     break;
                 case Fill:
+                    if (chunkBlocks > totalBlocks - expectedBlocks)
+                        throw new InvalidDataException("Sparse chunks exceed the declared block count.");
+                    expectedBlocks += chunkBlocks;
                     if (dataSize != 4)
                         throw new InvalidDataException($"Sparse fill chunk {index} must contain one 32-bit value.");
-                    ReadExactly(stream, chunkHeader.AsSpan(0, 4));
+                    ReadExactly(stream, valueBuffer);
+                    if (verifyCrc)
+                        crc = CrcRepeat(crc, valueBuffer, expanded);
                     break;
                 case DontCare:
+                    if (chunkBlocks > totalBlocks - expectedBlocks)
+                        throw new InvalidDataException("Sparse chunks exceed the declared block count.");
+                    expectedBlocks += chunkBlocks;
                     if (dataSize != 0)
                         throw new InvalidDataException($"Sparse don't-care chunk {index} must not contain data.");
+                    if (verifyCrc)
+                        crc = CrcRepeat(crc, ReadOnlySpan<byte>.Empty, expanded);
                     break;
                 case Crc32:
-                    if (dataSize != 4 || chunkBlocks != 0)
+                    if (chunkBlocks != 0)
+                        throw new InvalidDataException($"Sparse CRC chunk {index} must not declare blocks.");
+                    if (dataSize != 4)
                         throw new InvalidDataException($"Sparse CRC chunk {index} is malformed.");
-                    ReadExactly(stream, chunkHeader.AsSpan(0, 4));
+                    ReadExactly(stream, valueBuffer);
+                    crcChunks++;
+                    lastCrcBlock = expectedBlocks;
+                    var stored = BinaryPrimitives.ReadUInt32LittleEndian(valueBuffer);
+                    if (verifyCrc && stored != crc)
+                        throw new InvalidDataException(
+                            $"Sparse CRC32 chunk {index} mismatch: stored 0x{stored:X8}, computed 0x{crc:X8}.");
                     break;
                 default:
                     throw new InvalidDataException($"Sparse chunk {index} has unsupported type 0x{type:X4}.");
@@ -118,8 +162,76 @@ public static class SparseImage
         if (expectedBlocks != totalBlocks)
             throw new InvalidDataException(
                 $"Sparse image declares {totalBlocks} blocks but chunks cover {expectedBlocks}.");
+
         var expandedSize = checked((long)totalBlocks * blockSize);
-        return new SparseImageInfo((int)blockSize, totalBlocks, expandedSize, (int)totalChunks);
+        return new SparseImageInfo((int)blockSize, totalBlocks, expandedSize, (int)totalChunks)
+        {
+            Crc32ChunkCount = crcChunks,
+            Crc32Verified = verifyCrc && crcChunks > 0,
+            Crc32CoversAllBlocks = crcChunks > 0 && lastCrcBlock == totalBlocks
+        };
+    }
+
+    private static uint ReadAndCrc(Stream stream, long count, byte[] buffer, uint crc)
+    {
+        while (count > 0)
+        {
+            var want = (int)Math.Min(count, buffer.Length);
+            ReadExactly(stream, buffer.AsSpan(0, want));
+            crc = UpdateCrc(crc, buffer.AsSpan(0, want));
+            count -= want;
+        }
+        return crc;
+    }
+
+    private static uint CrcRepeat(uint crc, ReadOnlySpan<byte> pattern, long length)
+    {
+        if (length <= 0) return crc;
+        var buffer = new byte[CopyBufferSize];
+        if (pattern.Length == 0)
+        {
+            Array.Clear(buffer);
+            while (length > 0)
+            {
+                var count = (int)Math.Min(length, buffer.Length);
+                crc = UpdateCrc(crc, buffer.AsSpan(0, count));
+                length -= count;
+            }
+            return crc;
+        }
+
+        var patternOffset = 0;
+        while (length > 0)
+        {
+            var count = (int)Math.Min(length, buffer.Length);
+            for (var index = 0; index < count; index++)
+                buffer[index] = pattern[(patternOffset + index) % pattern.Length];
+            crc = UpdateCrc(crc, buffer.AsSpan(0, count));
+            patternOffset = (patternOffset + count) % pattern.Length;
+            length -= count;
+        }
+        return crc;
+    }
+
+    private static uint UpdateCrc(uint crc, ReadOnlySpan<byte> data)
+    {
+        var value = ~crc;
+        foreach (var item in data)
+            value = Crc32Table[(value ^ item) & 0xFF] ^ (value >> 8);
+        return ~value;
+    }
+
+    private static uint[] CreateCrc32Table()
+    {
+        var table = new uint[256];
+        for (uint index = 0; index < table.Length; index++)
+        {
+            var value = index;
+            for (var bit = 0; bit < 8; bit++)
+                value = (value & 1) != 0 ? 0xEDB88320u ^ (value >> 1) : value >> 1;
+            table[index] = value;
+        }
+        return table;
     }
 
     private static void SkipBytes(Stream stream, long count, long fileLength)

@@ -5,6 +5,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [2.0.1] — 2026-12-08
+
+Safety and correctness release for the full-backup, GPT, device-selection and recovery paths. No payload content changed; the application version is 2.0.1.
+
+### Fixed
+
+- **Full-flash backup preflight (P0-1):** `ValidateFullBackupForFlashAsync` now shares the strict restore validator. It checks every manifest field, product, storage type, expected partition count, primary and backup GPT geometry/content, partition image existence, exact size, SHA-256, safe relative path, reparse points and duplicate records/files; it also requires the exact XML set and validates every `rawprogram` against the manifest and live GPT before Firehose.
+- **BackupGPT address (P0-2):** a symbolic `NUM_DISK_SECTORS-N.` offset must equal the live backup GPT sector count (UFS 5, eMMC 33). Zero, non-numeric, overflowing and mismatched offsets are rejected before any write.
+- **GPT image validation (P0-3):** PrimaryGPT and BackupGPT files must have the exact sector-size length, parse with valid header and partition-entry CRCs, describe the same disk and layout, and match the XML programs and live GPT. Empty, truncated, oversized and corrupt images are rejected.
+- **Recovery journal (P1-3):** every single-partition EDL write atomically records `prepared`, `write-started`, `verified` or `recovery-required`. An interrupted or failed write blocks all further destructive operations until the original image is restored with model, storage, GPT geometry and backup SHA-256 checks. The error text names the backup and journal paths.
+- **Multi-device EDL entry (P1-1):** automatic ADB/fastboot reboots require exactly one eligible device, refuse unauthorized/ambiguous/duplicate targets and re-scan immediately before the reboot command.
+- **Direct fastboot unlock (P1-2):** the direct scheme no longer promises an EDL safety backup. It has a separate warning and requires a typed `BACKUP` assertion of an external backup; no empty manifest or false "backup complete" log is produced.
+- **EDL-to-fastboot identity (P1-4):** after an EDL transition the app requires the actual fastboot serial and product plus a typed physical confirmation; the EDL confirmation cache is pruned when the target disappears.
+- **Bootloader lock reporting:** `verified by app` (ADB verified-boot green, no root/Magisk) is separated from `user asserted` (fastboot cannot inspect stock boot/init_boot). Existing fail-closed checks are unchanged.
+- **Firmware path containment (P2-2):** XML images and firmware paths are resolved through a reparse-safe final path, rejecting junctions/symlinks that escape the package.
+- **QDLoader COM mapping (P2-1):** COM ports are associated through devnode, ContainerId and parent/child chains; an ambiguous mapping yields a USB-only 9008 target instead of an unrelated COM port.
+- **Sparse CRC (P2-3):** CRC32 chunks are verified by streaming the expanded data; the expanded size is fail-closed if a CRC does not match. Structural validation remains separate.
+- **Embedded payload (P2-4):** the single-file build embeds a generated manifest with every relative path, length and SHA-256. Extraction verifies the complete archive set before writing `.ready`; a changed manifest re-extracts the versioned cache, with traversal, ADS, reserved-name and reparse-point protection.
+- **Background exceptions (P2-5):** unobserved task exceptions are logged before being marked observed.
+- **Full-backup GPT files:** a safety backup now stores exactly `PrimaryGptSectors * sectorSize` (6 sectors on UFS, 34 on eMMC) instead of a 512 KiB probe, and the manifest/XML validator expects those exact sizes.
+
+### Tests
+
+- Added 33 regression tests for the fixes above; the suite now has **52 tests**, all passing.
+- Coverage includes missing/tampered/wrong-size/traversal/reparse backup files, duplicate records, unaccounted live partitions, UFS/eMMC BackupGPT offsets, GPT CRCs and size mismatches, primary/backup disagreement, XML/package/live GPT mismatch, journal states and recovery, multi-device UI gating, direct-unlock wording, EDL-to-fastboot confirmation, payload manifest/extraction, PnP ambiguity and sparse CRC.
+- Validation was offline (build plus fake EDL/process layer). No physical phone was used for EDL, flash or unlock testing in this release environment.
+
+---
+
 ## [2.0.0] — 2026-12-08
 
 Rebased on **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4) and rebuilt the repository presentation.
@@ -69,5 +98,6 @@ First public release: a native C#/WPF replacement for the batch-script toolbox, 
 - Bundled payload: ADB, fastboot, firehose tools, QCN utilities, scrcpy, Magisk 29.0 and per-model EDL programmers.
 - Four offline tests covering the XML flash plan, GPT handling and the unlock/restore flow.
 
+[2.0.1]: ../../releases/tag/v2.0.1
 [2.0.0]: ../../releases/tag/v2.0.0
 [1.0.0]: ../../releases/tag/v1.0.0

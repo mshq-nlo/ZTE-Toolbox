@@ -6,12 +6,12 @@
 
 **A native C#/WPF reimplementation of the Chinese «中兴家族工具箱» — no BAT wrappers, no console windows, no bundled shell scripts.**
 
-[![Version](https://img.shields.io/badge/version-2.0.0-5E5CE6?style=flat-square)](../../releases/latest)
+[![Version](https://img.shields.io/badge/version-2.0.1-5E5CE6?style=flat-square)](../../releases/latest)
 [![Based on](https://img.shields.io/badge/based_on-ZTE_Family_Toolbox_1.3.1-30B0C7?style=flat-square)](#what-changed-in-200)
 [![Platform](https://img.shields.io/badge/platform-Windows_10%2F11_x64-0078D4?style=flat-square)](#edl-9008-requirements)
 [![.NET](https://img.shields.io/badge/.NET-10-512BD4?style=flat-square)](https://dotnet.microsoft.com/)
 [![License](https://img.shields.io/badge/license-MIT-2EA44F?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-19%2F19_passing-2EA44F?style=flat-square)](#tests)
+[![Tests](https://img.shields.io/badge/tests-52%2F52_passing-2EA44F?style=flat-square)](#tests)
 
 [Download](#download) · [Screenshots](#screenshots) · [Supported models](#supported-models) · [Build](#build-from-source) · [Changelog](CHANGELOG.md)
 
@@ -26,7 +26,7 @@ The original toolbox is a set of Windows batch scripts driving `adb`, `fastboot`
 This project keeps the proven **payload** (the same tools and per-model data) and replaces the shell layer with a real desktop application:
 
 - **Native operations.** ADB, fastboot, EDL/Sahara/Firehose, QCN and GPT work are called directly from C# — the app never starts a `.bat`.
-- **Predictable safety.** Every destructive action asks for confirmation, and unlock/wipe flows create a backup plus a `pending-restore.json` marker that survives a crash.
+- **Predictable safety.** Every destructive action asks for confirmation. EDL unlock/wipe flows create a backup plus a `pending-restore.json` marker that survives a crash; the direct fastboot unlock is labelled separately because it cannot create an EDL backup.
 - **Real device state.** Mode, Android version, A/B slot, bootloader lock state, root manager and firmware identity are read from the phone, cross-checked, and shown with an explicit confidence level.
 - **Readable diagnostics.** Every external command and its exit code go to a live log with copy/open-folder buttons.
 
@@ -38,8 +38,8 @@ Grab a build from the [**Releases**](../../releases/latest) page:
 
 | File | Contents |
 |---|---|
-| `ZTE-Toolbox-2.0.0-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
-| `ZTE-Toolbox-2.0.0-single.exe` | One self-contained executable with the whole payload embedded |
+| `ZTE-Toolbox-2.0.1-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
+| `ZTE-Toolbox-2.0.1-single.exe` | One self-contained executable with the whole payload embedded |
 
 The 7z archive has no root README/CHANGELOG/THIRD-PARTY files (the original payload keeps its three small tool readmes): unpack it completely and keep `payload` next to the executable.
 The single-file build needs no `payload` folder — on first launch it extracts the bundled payload to
@@ -83,6 +83,28 @@ Run either build **as administrator**. The binary payload is not stored in git �
 
 ---
 
+## What changed in 2.0.1
+
+2.0.1 is a safety and correctness release. It closes the audit findings in the full-backup gate, BackupGPT geometry, GPT image validation, device selection, direct-unlock messaging, recovery journaling and resource integrity. All **52 offline tests** pass; EDL/flash/unlock behavior was not exercised on physical hardware in the build environment.
+
+| Area | Change |
+|---|---|
+| **Full-flash backup gate** | Before Full Flash, every manifest field, partition image (existence, exact size, SHA-256, safe path, reparse points, duplicates), primary/backup GPT, XML set and live GPT layout is revalidated. Nothing is written if one file is missing or changed. |
+| **BackupGPT geometry** | `NUM_DISK_SECTORS-N.` now requires `N` to equal the live backup GPT sector count (UFS 5, eMMC 33); zero, wrong and overflowing offsets are rejected before Firehose. |
+| **GPT images** | PrimaryGPT/BackupGPT files must have the exact sector-size length, parse with valid header/entry CRCs, describe the same layout and agree with the XML programs and the live GPT. |
+| **Recovery journal** | Every single-partition EDL write stores an atomic journal before writing. An interrupted, cancelled or failed write leaves `recovery-required` and blocks further destructive operations until the original image is restored and readback-verified. |
+| **Device selection** | Automatic EDL reboots require exactly one eligible device, re-scan immediately before the command, and refuse ADB-unauthorized or changed targets. Multi-device and stale-target cases never reboot the first device. |
+| **Direct unlock** | The direct fastboot scheme no longer claims to create a safety backup. It shows a separate no-backup warning and requires a typed `BACKUP` assertion that an external backup exists; no empty manifest is created. |
+| **EDL → Fastboot** | After an EDL operation, the app asks for the actual fastboot serial and product and requires a typed physical confirmation instead of trusting a matching product code. |
+| **Bootloader lock** | The UI and log separate `verified by app` (ADB verified-boot green, no root) from `user asserted` (fastboot cannot attest stock boot/init_boot). Existing root, product and post-lock checks remain fail-closed. |
+| **Firmware paths** | XML images and firmware files are resolved through a reparse-safe real-path check, so junctions/symlinks cannot escape the package directory. |
+| **QDLoader 9008** | COM ports are matched by devnode, ContainerId and parent chain instead of the first free COM name; ambiguous mappings produce a USB-only target and no arbitrary port. |
+| **Sparse images** | Sparse CRC32 chunks are verified by streaming the expanded content without loading the whole image into RAM; a mismatch fails the preflight. |
+| **Embedded payload** | The single-file build carries a generated manifest with every path, length and SHA-256. Extraction validates the full set before writing `.ready`; the versioned cache is re-extracted when the manifest identity changes. |
+| **Diagnostics** | Unobserved background task exceptions are written to the log before being marked observed. |
+
+---
+
 ## What changed in 2.0.0
 
 The app now tracks **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4). The upstream update added one menu item and refreshed the model database; everything else was re-verified against the new payload.
@@ -94,7 +116,7 @@ The app now tracks **ZTE Family Toolbox 1.3.1** (previously 1.2.8-beta4). The up
 | **Unlock mappings** | AVB exploit paths for `NX733J` and `NX799J` (`anonymous1` / `8e`), matching the 1.3.1 batch file |
 | **Payload** | 39 per-model folders, 11 `variantflag.csv` tables (converted GB18030 → UTF-8), refreshed `dev.csv` |
 | **Localization** | Full translations of the new page in English, Russian and 简体中文 (538 keys per language) |
-| **Tests** | 19 offline tests, including strict XML/GPT planning, slot rollback, pending-recovery states, sparse parsing, QCN identity matching and the `ztecfg` patch round-trip |
+| **Tests** | 19 offline tests at the 2.0.0 release, including strict XML/GPT planning, slot rollback, pending-recovery states, sparse parsing, QCN identity matching and the `ztecfg` patch round-trip (52 tests in 2.0.1) |
 | **Accessibility** | Sidebar entries now expose proper UI Automation names instead of a type name |
 | **Docs** | This README, [CHANGELOG](CHANGELOG.md), [LICENSE](LICENSE), issue templates and screenshots |
 
@@ -192,7 +214,7 @@ A wrong variant does not unlock anything, but it can leave the phone on a themed
 3. Right-click the executable → **Run as administrator** (needed for drivers, EDL and Windows test-signing state).
 4. Pick the **exact** model in the model selector. The list uses English names and the product codes from `dev.csv`.
 5. Connect the phone; the header and **Overview** page show the detected mode.
-6. Choose a page. Destructive actions ask twice and create a backup first.
+6. Choose a page. Destructive actions ask twice; EDL-based flows create a backup first. The direct fastboot unlock is explicitly marked as having no app-created backup.
 
 > Do not launch the app through `dotnet ZteToolbox.dll` or a `.bat` wrapper — the executable is self-contained and detaches any inherited console.
 
@@ -203,7 +225,7 @@ A wrong variant does not unlock anything, but it can leave the phone on a themed
 | Page | Operations |
 |---|---|
 | **Overview** | Mode, Android version, active slot, bootloader state, root manager/version, firmware identity, integrity warnings |
-| **Unlock bootloader** | Fastboot unlock, native EDL schemes, two-step safety-confirmed locking, restore of the unlock backup |
+| **Unlock bootloader** | Fastboot unlock, native EDL schemes with a safety backup, two-step safety-confirmed locking, restore of the unlock backup. Direct fastboot unlock has no EDL backup and asks for an external-backup assertion |
 | **Magisk root** | Read boot via ADB or EDL, patch with the bundled Magisk, flash through fastboot/ADB/EDL, install the APK |
 | **Firmware variant** | Read, back up and patch the branded-edition identifier in `ztecfg` |
 | **EDL full flash** | Extract ZIP/7z packages, flash every `rawprogram*.xml`, reboot |
@@ -296,8 +318,41 @@ PASS  Variant table parses and patches ztecfg at offset 4320
 PASS  Sparse parser validates chunks and rejects trailing bytes
 PASS  Variant flag treats zero and truncated data as unproven
 PASS  QCN backup identity gates restore
+PASS  Device UI: reboot gating P1-1
+PASS  Device UI: direct unlock wording P1-2
+PASS  Device UI: EDL to fastboot reconfirmation P1-4
+PASS  Device UI: bootloader lock refusals
+PASS  Embedded payload manifest generation
+PASS  Embedded payload extraction and stale marker
+PASS  Embedded payload traversal rejected
+PASS  Embedded payload wrong hash/size rejected
+PASS  Unobserved task exception logged
+PASS  PnP COM mapping is device-bound
+PASS  Sparse CRC is verified across all blocks
+PASS  BackupGPT UFS symbolic offset
+PASS  BackupGPT eMMC symbolic offset
+PASS  BackupGPT table geometry
+PASS  GPT image exact sizes
+PASS  GPT image CRC validation
+PASS  Primary and backup GPT mismatch
+PASS  XML programs must match the GPT
+PASS  Firmware symlink escape is rejected
+PASS  Full backup preflight accepts a verified backup
+PASS  Full backup preflight rejects a missing image
+PASS  Full backup preflight rejects a tampered image
+PASS  Full backup preflight rejects a wrong-size image
+PASS  Full backup preflight rejects a tampered XML
+PASS  Full backup preflight rejects a tampered backup GPT
+PASS  Full backup preflight rejects duplicate partitions
+PASS  Full backup preflight rejects an unaccounted live partition
+PASS  Full backup preflight rejects traversal paths
+PASS  Full backup preflight rejects reparse points
+PASS  Partition journal blocks writes and recovers
+PASS  Partition journal rejects a tampered backup
+PASS  Partition journal corrupt state blocks writes
+PASS  Partition journal state transitions
 
-19/19 tests passed.
+52/52 tests passed.
 ```
 
 The tests need `source\payload` (or `source\..\build\payload`). Create a junction if your payload lives elsewhere:

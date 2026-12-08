@@ -157,10 +157,16 @@ public sealed class UserPartitionBackupManifest
 
 public sealed class FullBackupManifest
 {
-    public const int CurrentFormatVersion = 2;
+    public const int CurrentFormatVersion = 3;
     public int FormatVersion { get; set; } = CurrentFormatVersion;
     public bool IsComplete { get; set; }
     public int ExpectedPartitions { get; set; }
+    /// <summary>
+    /// Live partitions that this backup intentionally does not contain. The list is
+    /// written by BackupAllAsync; the flash preflight requires it to explain every
+    /// live partition missing from <see cref="Partitions"/> instead of guessing.
+    /// </summary>
+    public List<string> ExcludedPartitions { get; set; } = [];
     public List<string> Errors { get; set; } = [];
     public string Product { get; set; } = "";
     public string Name { get; set; } = "";
@@ -400,6 +406,7 @@ public sealed class ToolboxOperations
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(partition);
+        EnsureNoPartitionRecovery();
         if (!File.Exists(image)) throw new FileNotFoundException("Image not found", image);
         if (EdlService.IsSparse(image))
             throw new InvalidOperationException(
@@ -446,30 +453,78 @@ public sealed class ToolboxOperations
         await File.WriteAllTextAsync(backupFile + ".sha256", backupSha + Environment.NewLine, ct);
         _log.Info("partition", $"Original {partition.Name} saved to {backupFile}");
 
-        await _edl.WritePartitionAsync(session.Port, session.Memory, partition.Name,
-            partition.StartSector, partition.SectorCount, image, partition.Lun, session.WorkDirectory, ct);
+        var journalStore = new PartitionWriteJournalStore(_paths.BackupRoot);
+        var journal = new PartitionWriteJournal
+        {
+            OperationId = Guid.NewGuid().ToString("N"),
+            Product = model.Product,
+            Model = model.Name,
+            Memory = EdlStorage.Normalize(session.Memory),
+            Lun = partition.Lun,
+            Partition = partition.Name,
+            StartSector = partition.StartSector,
+            SectorCount = partition.SectorCount,
+            SectorSize = partition.SectorSize,
+            SizeBytes = partition.SizeBytes,
+            BackupFile = backupFile,
+            BackupSizeBytes = backupInfo.Length,
+            BackupSha256 = backupSha,
+            ImageFile = Path.GetFullPath(image),
+            ImageSizeBytes = fileSize,
+            ImageSha256 = imageSha,
+            State = PartitionWriteJournalStates.Prepared
+        };
+        journalStore.Save(journal);
+        journal.State = PartitionWriteJournalStates.WriteStarted;
+        journal.Updated = DateTimeOffset.Now.ToString("O");
+        journalStore.Save(journal);
 
-        var verify = Path.Combine(session.WorkDirectory,
-            "partition_verify_" + Guid.NewGuid().ToString("N") + ".bin");
         try
         {
-            await _edl.ReadPartitionAsync(session.Port, session.Memory, partition.Name, partition.Lun,
-                partition.StartSector, partition.SectorCount, verify, session.WorkDirectory, ct);
-            var verifyInfo = new FileInfo(verify);
-            if (verifyInfo.Length != partition.SizeBytes)
-                throw new InvalidDataException(
-                    $"{partition.Name} readback is {verifyInfo.Length} bytes, expected {partition.SizeBytes}.");
-            var verifySha = await ComputeSha256Async(verify, ct);
-            if (!verifySha.Equals(imageSha, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException(
-                    $"{partition.Name} readback SHA-256 does not match the image. " +
-                    $"The original is backed up at {backupFile}.");
+            await _edl.WritePartitionAsync(session.Port, session.Memory, partition.Name,
+                partition.StartSector, partition.SectorCount, image, partition.Lun, session.WorkDirectory, ct);
+
+            var verify = Path.Combine(session.WorkDirectory,
+                "partition_verify_" + Guid.NewGuid().ToString("N") + ".bin");
+            try
+            {
+                await _edl.ReadPartitionAsync(session.Port, session.Memory, partition.Name, partition.Lun,
+                    partition.StartSector, partition.SectorCount, verify, session.WorkDirectory, ct);
+                var verifyInfo = new FileInfo(verify);
+                if (verifyInfo.Length != partition.SizeBytes)
+                    throw new InvalidDataException(
+                        $"{partition.Name} readback is {verifyInfo.Length} bytes, expected {partition.SizeBytes}.");
+                var verifySha = await ComputeSha256Async(verify, ct);
+                if (!verifySha.Equals(imageSha, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException(
+                        $"{partition.Name} readback SHA-256 does not match the image. " +
+                        $"The original is backed up at {backupFile}.");
+            }
+            finally
+            {
+                try { if (File.Exists(verify)) File.Delete(verify); } catch { }
+            }
+
+            journal.State = PartitionWriteJournalStates.Verified;
+            journal.Updated = DateTimeOffset.Now.ToString("O");
+            journal.Error = null;
+            journalStore.Save(journal);
+            _log.Success("partition", $"{partition.Name} written and verified against the image SHA-256.");
         }
-        finally
+        catch (OperationCanceledException ex)
         {
-            try { if (File.Exists(verify)) File.Delete(verify); } catch { }
+            MarkPartitionRecoveryRequired(journalStore, journal, ex.Message);
+            throw new OperationCanceledException(
+                $"The write of {partition.Name} was cancelled after it started and requires recovery. " +
+                $"Original backup: {backupFile}. Journal: {journalStore.JournalPath}.", ex, ct);
         }
-        _log.Success("partition", $"{partition.Name} written and verified against the image SHA-256.");
+        catch (Exception ex)
+        {
+            MarkPartitionRecoveryRequired(journalStore, journal, ex.Message);
+            throw new InvalidOperationException(
+                $"The write of {partition.Name} failed after it started and requires recovery. " +
+                $"Original backup: {backupFile}. Journal: {journalStore.JournalPath}. " + ex.Message, ex);
+        }
     }
 
     public static FlashXmlPlan BuildFlashPlan(string folder, string memory, bool requireAllLuns) =>
@@ -477,15 +532,16 @@ public sealed class ToolboxOperations
 
     public async Task FlashXmlFolderAsync(EdlSession session, FlashXmlPlan plan,
         FlashPlanSnapshot snapshot, FullBackupManifest requiredBackup, bool abLayout,
-        CancellationToken ct, IProgress<BackupProgress>? progress = null)
+        CancellationToken ct, IProgress<BackupProgress>? progress = null, ToolboxModel? model = null)
     {
+        EnsureNoPartitionRecovery();
         plan.ValidateForMemory(session.Memory);
         foreach (var ignored in plan.Ignored)
             _log.Info("flash", "Ignoring: " + ignored);
 
         var tables = await ReadPartitionMapAsync(session, ct, progress);
         plan.ValidateAgainstGpt(tables, session.Memory);
-        await ValidateFullBackupForFlashAsync(requiredBackup, tables, ct);
+        await ValidateFullBackupForFlashAsync(requiredBackup, model?.Product, session.Memory, tables, ct);
 
         // Rehash the exact XML and image bytes immediately before Firehose. This is
         // the last gate against a package changed during EDL connect/wait.
@@ -582,11 +638,21 @@ public sealed class ToolboxOperations
             ct.ThrowIfCancellationRequested();
             var gptName = $"gpt_main{table.Lun}.bin";
             var gptTarget = Path.Combine(folder, gptName);
+            var primaryGptBytes = checked((long)PrimaryGptSectors(session.Memory) *
+                                          EdlStorage.SectorSize(session.Memory));
+            var primarySource = new FileInfo(table.GptFile);
+            if (!primarySource.Exists || primarySource.Length < primaryGptBytes)
+                throw new InvalidDataException(
+                    $"The primary GPT read for LUN {table.Lun} is shorter than " +
+                    $"{primaryGptBytes} bytes. Backup is blocked.");
             File.Copy(table.GptFile, gptTarget, overwrite: true);
+            using (var stream = new FileStream(gptTarget, FileMode.Open, FileAccess.Write,
+                       FileShare.None))
+                stream.SetLength(primaryGptBytes);
             manifest.GptFiles.Add(new BackupFileEntry
             {
                 File = gptName,
-                SizeBytes = new FileInfo(gptTarget).Length,
+                SizeBytes = primaryGptBytes,
                 Sha256 = await ComputeSha256Async(gptTarget, ct)
             });
             if (!string.IsNullOrWhiteSpace(table.BackupGptFile) && File.Exists(table.BackupGptFile))
@@ -674,6 +740,12 @@ public sealed class ToolboxOperations
             Sha256 = await ComputeSha256Async(partitionXml, ct)
         });
         manifest.ExpectedPartitions = total;
+        manifest.ExcludedPartitions = tables.SelectMany(t => t.Partitions)
+            .Where(p => excluded.Contains(p.Name))
+            .Select(p => p.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
         manifest.Errors = errors;
         manifest.IsComplete = errors.Count == 0 && manifest.Partitions.Count == total;
         await File.WriteAllTextAsync(Path.Combine(folder, "backup.json"),
@@ -727,165 +799,28 @@ public sealed class ToolboxOperations
                 "The full backup does not identify a valid A/B slot. Restore is blocked.");
 
         var sectorSize = EdlStorage.SectorSize(session.Memory);
-        if (manifest.XmlFiles.Count == 0)
-            throw new InvalidDataException(
-                "The full backup has no XML integrity records. Restore is blocked.");
-        foreach (var xml in manifest.XmlFiles)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (xml.SizeBytes <= 0 || string.IsNullOrWhiteSpace(xml.Sha256))
-                throw new InvalidDataException(
-                    $"The full backup has no integrity data for XML {xml.File}. Restore is blocked.");
-            var name = Path.GetFileName(xml.File);
-            if (!name.Equals(xml.File, StringComparison.Ordinal)
-                || !(FlashXmlPlanner.IsRawProgramName(name)
-                     || name.Equals("partition.xml", StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidDataException(
-                    $"The full backup contains an unexpected XML record: {xml.File}. Restore is blocked.");
-            var path = ResolveBackupPath(folder, xml.File, xml.File);
-            await VerifyBackupFileAsync(path, xml.SizeBytes, xml.Sha256, xml.File, ct);
-        }
-
-        var gptByLun = new Dictionary<int, (BackupFileEntry? Primary, BackupFileEntry? Backup)>();
-        foreach (var gpt in manifest.GptFiles)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (gpt.SizeBytes <= 0 || string.IsNullOrWhiteSpace(gpt.Sha256))
-                throw new InvalidDataException(
-                    $"The full backup has no integrity data for {gpt.File}. Restore is blocked.");
-            var name = Path.GetFileName(gpt.File);
-            if (!name.Equals(gpt.File, StringComparison.Ordinal))
-                throw new InvalidDataException("The full backup GPT path is invalid. Restore is blocked.");
-            var primary = Regex.Match(name, @"^gpt_main(\d+)\.bin$", RegexOptions.IgnoreCase);
-            var backup = Regex.Match(name, @"^gpt_backup(\d+)\.bin$", RegexOptions.IgnoreCase);
-            if (!primary.Success && !backup.Success)
-                throw new InvalidDataException(
-                    $"The full backup contains an unexpected GPT file: {name}. Restore is blocked.");
-            var lun = int.Parse(primary.Success ? primary.Groups[1].Value : backup.Groups[1].Value);
-            var path = ResolveBackupPath(folder, gpt.File, gpt.File);
-            await VerifyBackupFileAsync(path, gpt.SizeBytes, gpt.Sha256, gpt.File, ct);
-            if (primary.Success)
-            {
-                if (gptByLun.TryGetValue(lun, out var existing) && existing.Primary is not null)
-                    throw new InvalidDataException($"The full backup has duplicate GPT data for LUN {lun}.");
-                gptByLun[lun] = (gpt, existing.Backup);
-            }
-            else
-            {
-                if (gptByLun.TryGetValue(lun, out var existing) && existing.Backup is not null)
-                    throw new InvalidDataException($"The full backup has duplicate backup GPT data for LUN {lun}.");
-                gptByLun[lun] = (existing.Primary, gpt);
-            }
-        }
-        if (manifest.GptFiles.Count == 0 || gptByLun.Count == 0)
-            throw new InvalidDataException(
-                "The full backup has no GPT files. Restore is blocked.");
-
+        EnsureNoPartitionRecovery();
         var tables = await ReadPartitionMapAsync(session, ct);
         if (tables.Count == 0)
             throw new InvalidOperationException("No valid GPT was readable; restore is blocked.");
-        foreach (var table in tables)
-        {
-            if (!gptByLun.TryGetValue(table.Lun, out var gpt) || gpt.Primary is null)
-                throw new InvalidDataException(
-                    $"The full backup has no primary GPT for LUN {table.Lun}. Restore is blocked.");
-            if (gpt.Backup is null)
-                throw new InvalidDataException(
-                    $"The full backup has no backup GPT for LUN {table.Lun}. Restore is blocked.");
-            var savedPrimary = Path.Combine(folder, gpt.Primary.File);
-            var savedBackup = Path.Combine(folder, gpt.Backup.File);
-            var primaryBytes = await File.ReadAllBytesAsync(savedPrimary, ct);
-            var backupBytes = await File.ReadAllBytesAsync(savedBackup, ct);
-            var saved = GptParser.Parse(primaryBytes, sectorSize, table.Lun);
-            var savedBackupLayout = GptParser.Parse(backupBytes, sectorSize, table.Lun);
-            if (!SameLayout(saved, savedBackupLayout))
-                throw new InvalidDataException(
-                    $"The full backup primary and backup GPT differ on LUN {table.Lun}. Restore is blocked.");
-            var allowedExtras = new[] { "vbmeta_a", "vbmeta_b", "pvmfw_a", "pvmfw_b" };
-            foreach (var live in table.Partitions)
-            {
-                var match = saved.FirstOrDefault(p =>
-                    p.Name.Equals(live.Name, StringComparison.OrdinalIgnoreCase));
-                if (match is null || match.FirstLba != live.StartSector
-                    || match.SectorCount != live.SectorCount)
-                    throw new InvalidDataException(
-                        $"The full backup GPT for LUN {table.Lun} does not match the live layout at " +
-                        $"partition {live.Name}. Restore is blocked.");
-            }
-            foreach (var savedPartition in saved)
-            {
-                if (table.Partitions.Any(p => p.Name.Equals(savedPartition.Name, StringComparison.OrdinalIgnoreCase)))
-                    continue;
-                if (!allowedExtras.Contains(savedPartition.Name, StringComparer.OrdinalIgnoreCase))
-                    throw new InvalidDataException(
-                        $"The full backup GPT for LUN {table.Lun} adds unexpected partition " +
-                        $"{savedPartition.Name}. Restore is blocked.");
-            }
-        }
-
-        foreach (var entry in manifest.Partitions)
-        {
-            ct.ThrowIfCancellationRequested();
-            ValidateBackupEntry(entry, sectorSize);
-            var table = tables.FirstOrDefault(t => t.Lun == entry.Lun)
-                        ?? throw new InvalidDataException(
-                            $"LUN {entry.Lun} from the full backup is not readable. Restore is blocked.");
-            var target = table.Partitions.FirstOrDefault(p =>
-                p.Name.Equals(entry.Name, StringComparison.OrdinalIgnoreCase))
-                         ?? throw new InvalidDataException(
-                             $"Partition {entry.Name} from the full backup does not exist. Restore is blocked.");
-            if (target.StartSector != entry.StartSector
-                || target.SectorCount != entry.SectorCount
-                || target.SectorSize != entry.SectorSize)
-                throw new InvalidDataException(
-                    $"Partition {entry.Name} geometry changed since the full backup. Restore is blocked.");
-            long expectedSize;
-            try
-            {
-                expectedSize = checked((long)entry.SectorCount * entry.SectorSize);
-            }
-            catch (OverflowException ex)
-            {
-                throw new InvalidDataException($"Partition {entry.Name}: size overflow.", ex);
-            }
-            var file = ResolveBackupPath(folder, entry.File, entry.Name);
-            await VerifyBackupFileAsync(file, expectedSize, entry.Sha256, entry.Name, ct);
-        }
-
-        var plan = FlashXmlPlanner.Build(folder, session.Memory, requireAllLuns: false);
-        var manifestRawNames = manifest.XmlFiles
-            .Select(x => Path.GetFileName(x.File))
-            .Where(FlashXmlPlanner.IsRawProgramName)
-            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        var planNames = plan.Files.Select(f => Path.GetFileName(f.Path))
-            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (!manifestRawNames.SequenceEqual(planNames, StringComparer.OrdinalIgnoreCase))
-            throw new InvalidDataException(
-                "The rawprogram XML set does not match backup.json. Restore is blocked.");
-        plan.ValidateExactXmlSet();
-        plan.ValidateForMemory(session.Memory);
-        plan.ValidateAgainstGpt(tables, session.Memory);
+        var validated = await ValidateFullBackupCoreAsync(folder, manifest, model.Product,
+            session.Memory, tables, allowSavedGptExtras: true, ct);
 
         var expectedWrites = manifest.Partitions.Count + manifest.GptFiles.Count;
         var completed = 0;
-        foreach (var entry in manifest.Partitions)
+        foreach (var item in validated.Partitions)
         {
             ct.ThrowIfCancellationRequested();
-            var partition = new PartitionLocation(entry.Name, entry.Lun, entry.StartSector,
-                entry.SectorCount, entry.SectorSize);
-            var file = ResolveBackupPath(folder, entry.File, entry.Name);
             completed++;
             progress?.Report(new BackupProgress(completed * 100.0 / expectedWrites,
-                $"[{completed}/{expectedWrites}] Restoring {entry.Name} (LUN {entry.Lun})..."));
-            await WritePartitionAsync(session, partition, file, ct);
+                $"[{completed}/{expectedWrites}] Restoring {item.Entry.Name} (LUN {item.Entry.Lun})..."));
+            await WritePartitionAsync(session, item.Target, item.File, ct, model);
         }
 
         foreach (var table in tables.OrderBy(t => t.Lun))
         {
             ct.ThrowIfCancellationRequested();
-            var gpt = gptByLun[table.Lun];
+            var gpt = validated.GptByLun[table.Lun];
             var primaryEntry = gpt.Primary ?? throw new InvalidDataException(
                 $"The full backup has no primary GPT for LUN {table.Lun}. Restore is blocked.");
             var backupEntry = gpt.Backup ?? throw new InvalidDataException(
@@ -897,9 +832,10 @@ public sealed class ToolboxOperations
                 $"[{completed}/{expectedWrites}] Restoring GPT LUN {table.Lun}..."));
             var primarySectors = session.Memory.Equals(EdlStorage.Emmc, StringComparison.OrdinalIgnoreCase)
                 ? 34ul : 6ul;
-            await WriteRawRangeAsync(session, "PrimaryGPT", table.Lun, 0, primarySectors, primaryPath, ct);
+            await WriteRawRangeAsync(session, "PrimaryGPT", table.Lun, 0, primarySectors, primaryPath,
+                model, ct);
             await WriteRawRangeAsync(session, "BackupGPT", table.Lun, table.BackupGptStart,
-                table.BackupGptSectors, backupPath, ct);
+                table.BackupGptSectors, backupPath, model, ct);
         }
 
         await SetBootableStorageDriveAsync(session, abLayout, ct);
@@ -907,7 +843,7 @@ public sealed class ToolboxOperations
     }
 
     private async Task WriteRawRangeAsync(EdlSession session, string label, int lun, ulong start,
-        ulong sectors, string sourceFile, CancellationToken ct)
+        ulong sectors, string sourceFile, ToolboxModel? model, CancellationToken ct)
     {
         var sectorSize = EdlStorage.SectorSize(session.Memory);
         var required = checked((long)sectors * sectorSize);
@@ -933,7 +869,7 @@ public sealed class ToolboxOperations
                 }
             }
             await WritePartitionAsync(session,
-                new PartitionLocation(label, lun, start, sectors, sectorSize), work, ct);
+                new PartitionLocation(label, lun, start, sectors, sectorSize), work, ct, model);
         }
         finally
         {
@@ -945,6 +881,7 @@ public sealed class ToolboxOperations
         string slot, IProgress<BackupProgress>? progress, CancellationToken ct,
         Action<UnlockBackupManifest>? manifestSaved = null)
     {
+        EnsureNoPartitionRecovery();
         slot = (slot ?? "").Trim().ToLowerInvariant();
         if (model.IsAB && slot is not ("a" or "b"))
             throw new InvalidOperationException(
@@ -1095,7 +1032,7 @@ public sealed class ToolboxOperations
 
         async Task WriteStepAsync(PartitionLocation partition, string image, string step)
         {
-            await WritePartitionAsync(session, partition, image, ct);
+            await WritePartitionAsync(session, partition, image, ct, model);
             manifest.LastStep = step;
             manifest.CompletedSteps.Add(step);
             SaveUnlockManifest(folder, manifest);
@@ -1209,6 +1146,33 @@ public sealed class ToolboxOperations
     {
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(model);
+
+        // A failed unlock write leaves both a pending-restore marker and a partition
+        // write journal. The unlock backup covers the journaled partition, so this
+        // verified restore is allowed to repair it; the journal is removed only after
+        // every manifest partition has been written back and readback-verified.
+        var journalStore = new PartitionWriteJournalStore(_paths.BackupRoot);
+        var journalState = journalStore.GetState();
+        var unlockCoversJournal = false;
+        if (journalState.BlocksDestructiveWrites)
+        {
+            if (journalState.Status == PartitionWriteJournalStatus.Corrupt)
+                throw new InvalidOperationException(
+                    "A corrupt partition write journal exists. Restore is blocked. Keep " +
+                    journalStore.JournalPath + " and restore the partition manually. " + journalState.Error);
+            var journal = journalState.Journal!;
+            unlockCoversJournal = manifest.Partitions.Any(e =>
+                e.Name.Equals(journal.Partition, StringComparison.OrdinalIgnoreCase)
+                && e.Lun == journal.Lun
+                && e.StartSector == journal.StartSector
+                && e.SectorCount == journal.SectorCount
+                && e.SectorSize == journal.SectorSize);
+            if (!unlockCoversJournal)
+                throw new InvalidOperationException(
+                    $"The partition write journal for {journal.Partition} (LUN {journal.Lun}) " +
+                    "is not covered by this unlock backup. Restore that partition first. Journal: " +
+                    journalStore.JournalPath + ".");
+        }
         if (string.IsNullOrWhiteSpace(backupFolder) || !Directory.Exists(backupFolder))
             throw new DirectoryNotFoundException(
                 "The unlock backup folder does not exist; restore is blocked. " + backupFolder);
@@ -1458,6 +1422,13 @@ public sealed class ToolboxOperations
             }
         }
 
+        if (unlockCoversJournal)
+        {
+            journalStore.Delete();
+            _log.Info("unlock",
+                "Partition write journal cleared after all unlock backup partitions were restored and verified.");
+        }
+
         if (manifest.AbLayout)
         {
             await SetSlotEdlAsync(session, model, manifest.Slot, ct);
@@ -1478,7 +1449,7 @@ public sealed class ToolboxOperations
                 await ComputeSha256Async(miscBeforeWipe, ct) + Environment.NewLine, ct);
             _log.Info("unlock", "Current misc saved before the data-wipe flag: " + miscBeforeWipe);
 
-            await WritePartitionAsync(session, misc, wipeFile, ct);
+            await WritePartitionAsync(session, misc, wipeFile, ct, model);
             var verifyWipe = Path.Combine(session.WorkDirectory,
                 "wipe_verify_" + Guid.NewGuid().ToString("N") + ".bin");
             try
@@ -1543,6 +1514,7 @@ public sealed class ToolboxOperations
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(model);
+        EnsureNoPartitionRecovery();
         if (!model.IsAB)
             throw new InvalidOperationException(
                 "This model is not A/B. Refusing to change the active slot.");
@@ -1764,6 +1736,7 @@ public sealed class ToolboxOperations
     public async Task FlashRecoveryAsync(EdlSession session, ToolboxModel model, string slot,
         string recoveryImage, bool injectIntoBoot, CancellationToken ct)
     {
+        EnsureNoPartitionRecovery();
         ValidateAndroidBootImage(recoveryImage, "recovery image");
         slot = (slot ?? "").Trim().ToLowerInvariant();
         if (model.IsAB && slot is not ("a" or "b"))
@@ -1784,7 +1757,7 @@ public sealed class ToolboxOperations
             await BackupPartitionAsync(session, boot, Path.GetDirectoryName(backup)!, Path.GetFileName(backup), null, ct);
             var patched = Path.Combine(session.WorkDirectory, "boot_recovery.img");
             await _magisk.InjectRecoveryAsync(backup, recoveryImage, patched, ct);
-            await WritePartitionAsync(session, boot, patched, ct);
+            await WritePartitionAsync(session, boot, patched, ct, model);
             return;
         }
 
@@ -1802,7 +1775,7 @@ public sealed class ToolboxOperations
             await BackupPartitionAsync(session, boot, Path.GetDirectoryName(backup)!, Path.GetFileName(backup), null, ct);
             var patched = Path.Combine(session.WorkDirectory, "boot_recovery.img");
             await _magisk.InjectRecoveryAsync(backup, recoveryImage, patched, ct);
-            await WritePartitionAsync(session, boot, patched, ct);
+            await WritePartitionAsync(session, boot, patched, ct, model);
             return;
         }
 
@@ -1810,12 +1783,13 @@ public sealed class ToolboxOperations
             $"{model.Product}_{recovery.Name}_{DateTime.Now:yyyyMMdd_HHmmss}.img");
         await BackupPartitionAsync(session, recovery, Path.GetDirectoryName(original)!,
             Path.GetFileName(original), null, ct);
-        await WritePartitionAsync(session, recovery, recoveryImage, ct);
+        await WritePartitionAsync(session, recovery, recoveryImage, ct, model);
     }
 
     public async Task FlashBootAsync(EdlSession session, ToolboxModel model, string bootImage,
         string? slot, CancellationToken ct)
     {
+        EnsureNoPartitionRecovery();
         ValidateAndroidBootImage(bootImage, "boot image");
         slot = (slot ?? "").Trim().ToLowerInvariant();
         if (model.IsAB && slot is not ("a" or "b"))
@@ -1836,7 +1810,7 @@ public sealed class ToolboxOperations
         await BackupPartitionAsync(session, boot, Path.GetDirectoryName(backup)!,
             Path.GetFileName(backup), null, ct);
 
-        await WritePartitionAsync(session, boot, bootImage, ct);
+        await WritePartitionAsync(session, boot, bootImage, ct, model);
     }
 
     private static void ValidateAndroidBootImage(string path, string description)
@@ -1867,7 +1841,7 @@ public sealed class ToolboxOperations
     }
 
     private async Task WritePartitionAsync(EdlSession session, PartitionLocation partition,
-        string image, CancellationToken ct)
+        string image, CancellationToken ct, ToolboxModel? model = null)
     {
         ArgumentNullException.ThrowIfNull(partition);
         if (string.IsNullOrWhiteSpace(image) || !File.Exists(image))
@@ -1883,6 +1857,8 @@ public sealed class ToolboxOperations
             throw new InvalidOperationException(
                 $"Image '{Path.GetFileName(image)}' is {size} bytes, larger than partition " +
                 $"{partition.Name} ({partition.SizeBytes} bytes). Refusing an over-sized write.");
+
+        EnsureNoPartitionRecovery();
 
         var backupFolder = Path.Combine(_paths.BackupRoot, "prewrite");
         Directory.CreateDirectory(backupFolder);
@@ -1900,37 +1876,122 @@ public sealed class ToolboxOperations
         var originalSha = await ComputeSha256Async(original, ct);
         await File.WriteAllTextAsync(original + ".sha256", originalSha + Environment.NewLine, ct);
 
-        await _edl.WritePartitionAsync(session.Port, session.Memory, partition.Name,
-            partition.StartSector, partition.SectorCount, image, partition.Lun, session.WorkDirectory, ct);
+        // GPT slot/raw ranges are protected by the unlock/slot recovery journals; the
+        // per-partition journal covers real partitions so its recovery can verify the
+        // live GPT geometry before writing the original image back.
+        var isRawGptRange = partition.Name.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase)
+                            || partition.Name.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase);
+        PartitionWriteJournalStore? journalStore = null;
+        PartitionWriteJournal? journal = null;
+        if (!isRawGptRange)
+        {
+            var imageSha = await ComputeSha256Async(image, ct);
+            journalStore = new PartitionWriteJournalStore(_paths.BackupRoot);
+            journal = new PartitionWriteJournal
+            {
+                OperationId = Guid.NewGuid().ToString("N"),
+                Product = model?.Product ?? "",
+                Model = model?.Name ?? "",
+                Memory = EdlStorage.Normalize(session.Memory),
+                Lun = partition.Lun,
+                Partition = partition.Name,
+                StartSector = partition.StartSector,
+                SectorCount = partition.SectorCount,
+                SectorSize = partition.SectorSize,
+                SizeBytes = partition.SizeBytes,
+                BackupFile = original,
+                BackupSizeBytes = originalInfo.Length,
+                BackupSha256 = originalSha,
+                ImageFile = Path.GetFullPath(image),
+                ImageSizeBytes = size,
+                ImageSha256 = imageSha,
+                State = PartitionWriteJournalStates.Prepared
+            };
+            journalStore.Save(journal);
+            journal.State = PartitionWriteJournalStates.WriteStarted;
+            journal.Updated = DateTimeOffset.Now.ToString("O");
+            journalStore.Save(journal);
+        }
 
-        var readback = Path.Combine(session.WorkDirectory,
-            $"verify_{partition.Name}_{Guid.NewGuid():N}.img");
         try
         {
-            await _edl.ReadPartitionAsync(session.Port, session.Memory, partition.Name, partition.Lun,
-                partition.StartSector, partition.SectorCount, readback, session.WorkDirectory, ct);
-            var readbackInfo = new FileInfo(readback);
-            if (!readbackInfo.Exists || readbackInfo.Length != partition.SizeBytes)
-                throw new InvalidDataException(
-                    $"Readback of {partition.Name} is {readbackInfo.Length} bytes, " +
-                    $"expected {partition.SizeBytes}.");
+            await _edl.WritePartitionAsync(session.Port, session.Memory, partition.Name,
+                partition.StartSector, partition.SectorCount, image, partition.Lun, session.WorkDirectory, ct);
 
-            var sourceHash = await HashPrefixAsync(image, size, ct);
-            var readHash = await HashPrefixAsync(readback, size, ct);
-            if (!sourceHash.SequenceEqual(readHash))
-                throw new InvalidDataException(
-                    $"Readback verification failed for {partition.Name}: SHA256 mismatch. " +
-                    $"The original is backed up at {original}.");
-            if (size < partition.SizeBytes && !await TailEqualsAsync(readback, original, size, ct))
-                throw new InvalidDataException(
-                    $"Readback verification failed for {partition.Name}: bytes after the image changed. " +
-                    $"The original is backed up at {original}.");
+            var readback = Path.Combine(session.WorkDirectory,
+                $"verify_{partition.Name}_{Guid.NewGuid():N}.img");
+            try
+            {
+                await _edl.ReadPartitionAsync(session.Port, session.Memory, partition.Name, partition.Lun,
+                    partition.StartSector, partition.SectorCount, readback, session.WorkDirectory, ct);
+                var readbackInfo = new FileInfo(readback);
+                if (!readbackInfo.Exists || readbackInfo.Length != partition.SizeBytes)
+                    throw new InvalidDataException(
+                        $"Readback of {partition.Name} is {readbackInfo.Length} bytes, " +
+                        $"expected {partition.SizeBytes}.");
+
+                var sourceHash = await HashPrefixAsync(image, size, ct);
+                var readHash = await HashPrefixAsync(readback, size, ct);
+                if (!sourceHash.SequenceEqual(readHash))
+                    throw new InvalidDataException(
+                        $"Readback verification failed for {partition.Name}: SHA256 mismatch. " +
+                        $"The original is backed up at {original}.");
+                if (size < partition.SizeBytes && !await TailEqualsAsync(readback, original, size, ct))
+                    throw new InvalidDataException(
+                        $"Readback verification failed for {partition.Name}: bytes after the image changed. " +
+                        $"The original is backed up at {original}.");
+            }
+            finally
+            {
+                try { if (File.Exists(readback)) File.Delete(readback); } catch { }
+            }
+
+            if (journal is not null && journalStore is not null)
+            {
+                journal.State = PartitionWriteJournalStates.Verified;
+                journal.Updated = DateTimeOffset.Now.ToString("O");
+                journal.Error = null;
+                journalStore.Save(journal);
+            }
             _log.Success("edl",
                 $"Readback verification passed for {partition.Name}; original saved to {original}");
         }
-        finally
+        catch (OperationCanceledException ex) when (journal is not null && journalStore is not null)
         {
-            try { File.Delete(readback); } catch { }
+            MarkPartitionRecoveryRequired(journalStore, journal, ex.Message);
+            throw new OperationCanceledException(
+                $"The write of {partition.Name} was cancelled after it started and requires recovery. " +
+                $"Original backup: {original}. Journal: {journalStore.JournalPath}.", ex, ct);
+        }
+        catch (Exception ex) when (journal is not null && journalStore is not null)
+        {
+            MarkPartitionRecoveryRequired(journalStore, journal, ex.Message);
+            throw new InvalidOperationException(
+                $"The write of {partition.Name} failed after it started and requires recovery. " +
+                $"Original backup: {original}. Journal: {journalStore.JournalPath}. " + ex.Message, ex);
+        }
+    }
+
+    private void MarkPartitionRecoveryRequired(PartitionWriteJournalStore store,
+        PartitionWriteJournal journal, string error)
+    {
+        try
+        {
+            journal.State = PartitionWriteJournalStates.RecoveryRequired;
+            journal.Updated = DateTimeOffset.Now.ToString("O");
+            journal.Error = error;
+            store.Save(journal);
+            _log.Error("partition",
+                $"Write of {journal.Partition} (LUN {journal.Lun}) requires recovery. " +
+                $"Original backup: {journal.BackupFile}. Journal: {store.JournalPath}");
+        }
+        catch (Exception ex)
+        {
+            _log.Error("partition",
+                "Could not persist the recovery journal at " + store.JournalPath + ": " + ex.Message);
+            throw new InvalidOperationException(
+                "The partition write failed and the recovery journal could not be saved. " +
+                "Keep the original backup at " + journal.BackupFile + ".", ex);
         }
     }
 
@@ -1980,8 +2041,10 @@ public sealed class ToolboxOperations
         return FindPartition(tables, name);
     }
 
-    public async Task ClearFrpAsync(EdlSession session, CancellationToken ct)
+    public async Task ClearFrpAsync(EdlSession session, CancellationToken ct,
+        ToolboxModel? model = null)
     {
+        EnsureNoPartitionRecovery();
         var tables = await ReadPartitionMapAsync(session, ct);
         var frp = FindPartition(tables, "frp")
                   ?? throw new InvalidOperationException("No frp partition was found.");
@@ -1990,12 +2053,14 @@ public sealed class ToolboxOperations
         var empty = Path.Combine(_paths.OtherDirectory, "frp_empty.img");
         if (!File.Exists(empty)) throw new FileNotFoundException("frp_empty.img is missing.", empty);
         ValidateZeroFillImage(empty, frp);
-        await WritePartitionAsync(session, frp, empty, ct);
+        await WritePartitionAsync(session, frp, empty, ct, model);
         _log.Success("tools", "FRP partition cleared.");
     }
 
-    public async Task ClearEfispAsync(EdlSession session, CancellationToken ct)
+    public async Task ClearEfispAsync(EdlSession session, CancellationToken ct,
+        ToolboxModel? model = null)
     {
+        EnsureNoPartitionRecovery();
         var tables = await ReadPartitionMapAsync(session, ct);
         var efisp = FindPartition(tables, "efisp")
                     ?? throw new InvalidOperationException("No efisp partition was found.");
@@ -2004,7 +2069,7 @@ public sealed class ToolboxOperations
         var empty = Path.Combine(_paths.OtherDirectory, "8e5gbl", "efisp_empty.img");
         if (!File.Exists(empty)) throw new FileNotFoundException("efisp_empty.img is missing.", empty);
         ValidateZeroFillImage(empty, efisp);
-        await WritePartitionAsync(session, efisp, empty, ct);
+        await WritePartitionAsync(session, efisp, empty, ct, model);
         _log.Success("tools", "efisp partition cleared.");
     }
 
@@ -2017,6 +2082,7 @@ public sealed class ToolboxOperations
         VariantFlagEntry target, IReadOnlyCollection<string>? knownCodes, IProgress<BackupProgress>? progress,
         CancellationToken ct)
     {
+        EnsureNoPartitionRecovery();
         if (target.Bytes.Length != VariantFlagService.FlagLength)
             throw new ArgumentException("The selected variant is not a 32-byte identifier.", nameof(target));
 
@@ -2053,7 +2119,7 @@ public sealed class ToolboxOperations
         VariantFlagService.WriteFlag(workImage, target);
 
         progress?.Report(new BackupProgress(80, "Flashing the ztecfg partition..."));
-        await WritePartitionAsync(session, ztecfg, workImage, ct);
+        await WritePartitionAsync(session, ztecfg, workImage, ct, model);
         _log.Success("variant", $"Variant changed: '{previous}' -> '{target.Code}'.");
 
         progress?.Report(new BackupProgress(100, "Variant written. Reboot the phone."));
@@ -2063,6 +2129,7 @@ public sealed class ToolboxOperations
     public async Task ApplyWipeDataFlagAsync(EdlSession session, ToolboxModel model, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(model);
+        EnsureNoPartitionRecovery();
         var tables = await ReadPartitionMapAsync(session, ct);
         var misc = FindPartition(tables, "misc")
                    ?? throw new InvalidOperationException("No misc partition was found.");
@@ -2106,7 +2173,7 @@ public sealed class ToolboxOperations
         await File.WriteAllTextAsync(backup + ".sha256", backupSha + Environment.NewLine, ct);
         _log.Info("tools", "misc saved before the data-wipe flag: " + backup);
 
-        await WritePartitionAsync(session, misc, wipe, ct);
+        await WritePartitionAsync(session, misc, wipe, ct, model);
         var verify = Path.Combine(session.WorkDirectory,
             "wipe_verify_" + Guid.NewGuid().ToString("N") + ".bin");
         try
@@ -2124,6 +2191,11 @@ public sealed class ToolboxOperations
         }
         _log.Success("tools", "Factory reset flag written to misc and verified.");
     }
+
+    private static ulong PrimaryGptSectors(string memory) =>
+        EdlStorage.Normalize(memory).Equals(EdlStorage.Emmc, StringComparison.OrdinalIgnoreCase)
+            ? 34ul
+            : 6ul;
 
     private static XElement GptProgram(string fileName, int lun, string memory, bool primary)
     {
@@ -2250,6 +2322,182 @@ public sealed class ToolboxOperations
         return state.Status == PendingRestoreStatus.Valid ? state.Marker : null;
     }
 
+    public string PartitionWriteJournalPath =>
+        new PartitionWriteJournalStore(_paths.BackupRoot).JournalPath;
+
+    public PartitionWriteJournalState GetPartitionWriteJournalState() =>
+        new PartitionWriteJournalStore(_paths.BackupRoot).GetState();
+
+    public PartitionWriteJournal? GetPartitionWriteJournal() =>
+        GetPartitionWriteJournalState().Journal;
+
+    /// <summary>
+    /// Fails closed while a partition write journal exists in a state that may
+    /// mean the phone holds a partially written partition or an unverified image.
+    /// </summary>
+    public void EnsureNoPartitionRecovery()
+    {
+        var state = GetPartitionWriteJournalState();
+        if (!state.BlocksDestructiveWrites) return;
+        if (state.Status == PartitionWriteJournalStatus.Corrupt)
+            throw new InvalidOperationException(
+                "A corrupt partition write journal exists. Destructive operations are blocked. " +
+                "Keep " + PartitionWriteJournalPath +
+                " and restore the original partition manually. " + state.Error);
+        var journal = state.Journal!;
+        throw new InvalidOperationException(
+            $"The partition write journal is in state '{journal.State}' for {journal.Partition} " +
+            $"(LUN {journal.Lun}, {journal.StartSector}+{journal.SectorCount}). " +
+            "Destructive operations are blocked. Restore the original image from " +
+            journal.BackupFile + " and verify the phone before clearing " +
+            PartitionWriteJournalPath + ". " + (journal.Error ?? ""));
+    }
+
+    /// <summary>
+    /// Restores the original partition recorded in the write journal, verifies the
+    /// full readback and clears the marker only after verification has passed.
+    /// The backup and the live GPT geometry are re-verified before any write.
+    /// </summary>
+    public async Task RecoverPartitionWriteAsync(EdlSession session, ToolboxModel model,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(model);
+        var store = new PartitionWriteJournalStore(_paths.BackupRoot);
+        var state = store.GetState();
+        if (state.Status == PartitionWriteJournalStatus.Missing)
+            throw new InvalidOperationException("No partition write recovery is required.");
+        if (state.Status == PartitionWriteJournalStatus.Corrupt)
+            throw new InvalidOperationException(
+                "A corrupt partition write journal exists. Automatic recovery is blocked. " +
+                "Keep " + store.JournalPath + " and restore the original partition manually. " + state.Error);
+        var journal = state.Journal!;
+        if (state.Status == PartitionWriteJournalStatus.Verified
+            || state.Status == PartitionWriteJournalStatus.Prepared)
+        {
+            store.Delete();
+            _log.Info("partition", "Removed a stale partition write journal that never started a write.");
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(journal.Product)
+            && !journal.Product.Equals(model.Product, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"The write journal belongs to {journal.Product}, but this phone is {model.Product}. " +
+                "Recovery is blocked.");
+        var memory = EdlStorage.Normalize(session.Memory);
+        if (!memory.Equals(EdlStorage.Normalize(journal.Memory), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"The write journal is for {journal.Memory} storage, but this session is {session.Memory}. " +
+                "Recovery is blocked.");
+        var sectorSize = EdlStorage.SectorSize(session.Memory);
+        if (journal.SectorSize != sectorSize)
+            throw new InvalidOperationException(
+                $"The write journal sector size {journal.SectorSize} does not match {sectorSize}. " +
+                "Recovery is blocked.");
+
+        var relative = Path.GetRelativePath(_paths.BackupRoot, journal.BackupFile);
+        if (Path.IsPathRooted(relative)
+            || relative.Equals("..", StringComparison.Ordinal)
+            || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            || relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal))
+            throw new InvalidDataException(
+                "The journal backup path escapes the backup root. Recovery is blocked.");
+        var backup = ResolveBackupPath(_paths.BackupRoot, relative, "Recovery backup");
+        if (!PathsEqual(backup, journal.BackupFile))
+            throw new InvalidDataException(
+                "The journal backup path is not canonical. Recovery is blocked.");
+        await VerifyBackupFileAsync(backup, journal.BackupSizeBytes, journal.BackupSha256,
+            "Recovery backup", ct);
+
+        var tables = await ReadPartitionMapAsync(session, ct);
+        var table = tables.FirstOrDefault(t => t.Lun == journal.Lun)
+                    ?? throw new InvalidOperationException(
+                        $"LUN {journal.Lun} is not readable. Recovery is blocked.");
+        var matches = table.Partitions.Where(p =>
+            p.Name.Equals(journal.Partition, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (matches.Count != 1)
+            throw new InvalidOperationException(
+                $"Partition {journal.Partition} is not uniquely present on LUN {journal.Lun}. " +
+                "Recovery is blocked.");
+        var target = matches[0];
+        if (target.StartSector != journal.StartSector
+            || target.SectorCount != journal.SectorCount
+            || target.SectorSize != journal.SectorSize
+            || target.SizeBytes != journal.SizeBytes)
+            throw new InvalidOperationException(
+                $"Partition {journal.Partition} changed since the failed write " +
+                $"(journal {journal.StartSector}+{journal.SectorCount}, live " +
+                $"{target.StartSector}+{target.SectorCount}). Recovery is blocked.");
+
+        journal.State = PartitionWriteJournalStates.RecoveryRequired;
+        journal.Updated = DateTimeOffset.Now.ToString("O");
+        journal.Error = "Recovery write in progress.";
+        store.Save(journal);
+        _log.Info("partition",
+            $"Restoring {target.Name} from {backup} (journal {store.JournalPath}).");
+
+        try
+        {
+            await _edl.WritePartitionAsync(session.Port, session.Memory, target.Name,
+                target.StartSector, target.SectorCount, backup, target.Lun, session.WorkDirectory, ct);
+            var readback = Path.Combine(session.WorkDirectory,
+                "recover_verify_" + Guid.NewGuid().ToString("N") + ".bin");
+            try
+            {
+                await _edl.ReadPartitionAsync(session.Port, session.Memory, target.Name, target.Lun,
+                    target.StartSector, target.SectorCount, readback, session.WorkDirectory, ct);
+                var info = new FileInfo(readback);
+                if (!info.Exists || info.Length != target.SizeBytes)
+                    throw new InvalidDataException(
+                        $"Recovery readback of {target.Name} is {info.Length} bytes, " +
+                        $"expected {target.SizeBytes}.");
+                var actual = await ComputeSha256Async(readback, ct);
+                if (!actual.Equals(journal.BackupSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException(
+                        $"Recovery readback of {target.Name} does not match the original SHA-256.");
+            }
+            finally
+            {
+                try { if (File.Exists(readback)) File.Delete(readback); } catch { }
+            }
+            store.Delete();
+            _log.Success("partition",
+                $"{target.Name} restored from the journal backup and verified; recovery marker cleared.");
+        }
+        catch (OperationCanceledException ex)
+        {
+            UpdatePartitionRecoveryError(store, journal, ex.Message);
+            throw new OperationCanceledException(
+                $"Recovery of {target.Name} was cancelled and is still required. " +
+                $"Backup: {backup}. Journal: {store.JournalPath}.", ex, ct);
+        }
+        catch (Exception ex)
+        {
+            UpdatePartitionRecoveryError(store, journal, ex.Message);
+            throw new InvalidOperationException(
+                $"Recovery of {target.Name} failed and is still required. " +
+                $"Backup: {backup}. Journal: {store.JournalPath}. " + ex.Message, ex);
+        }
+    }
+
+    private void UpdatePartitionRecoveryError(PartitionWriteJournalStore store,
+        PartitionWriteJournal journal, string error)
+    {
+        try
+        {
+            journal.State = PartitionWriteJournalStates.RecoveryRequired;
+            journal.Updated = DateTimeOffset.Now.ToString("O");
+            journal.Error = error;
+            store.Save(journal);
+        }
+        catch (Exception ex)
+        {
+            _log.Error("partition",
+                "Could not update the recovery journal at " + store.JournalPath + ": " + ex.Message);
+        }
+    }
+
     public void EnsureNoDestructiveRecovery(bool allowPendingUnlock = false)
     {
         var state = GetPendingRestoreState();
@@ -2272,6 +2520,23 @@ public sealed class ToolboxOperations
             throw new InvalidOperationException(
                 "A failed GPT slot rollback is pending. Restore " + gpt.Marker!.BackupFolder +
                 " before any other write operation.");
+
+        var journal = GetPartitionWriteJournalState();
+        if (journal.Status == PartitionWriteJournalStatus.Corrupt)
+            throw new InvalidOperationException(
+                "A corrupt partition write journal exists. Destructive operations are blocked. " +
+                "Keep " + PartitionWriteJournalPath +
+                " and restore the original partition manually. " + journal.Error);
+        if (journal.Status is PartitionWriteJournalStatus.WriteStarted
+            or PartitionWriteJournalStatus.RecoveryRequired)
+        {
+            if (allowPendingUnlock) return;
+            var item = journal.Journal!;
+            throw new InvalidOperationException(
+                $"A partition write of {item.Partition} (LUN {item.Lun}) requires recovery. " +
+                "Restore the original image from " + item.BackupFile +
+                " before any other write operation. Journal: " + PartitionWriteJournalPath + ".");
+        }
     }
 
     public PendingRestoreState GetGptRecoveryState()
@@ -2513,58 +2778,523 @@ public sealed class ToolboxOperations
         return best;
     }
 
+    private sealed record ResolvedBackupPartition(
+        BackupPartitionEntry Entry, PartitionLocation Target, string File);
+
+    private sealed record ValidatedFullBackup(
+        List<ResolvedBackupPartition> Partitions,
+        Dictionary<int, (BackupFileEntry Primary, BackupFileEntry Backup)> GptByLun);
+
     public async Task ValidateFullBackupForFlashAsync(FullBackupManifest backup,
         IReadOnlyList<PartitionTable> tables, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(backup);
-        if (!backup.IsComplete || backup.Errors.Count > 0
-            || backup.FormatVersion != FullBackupManifest.CurrentFormatVersion)
+        var memory = EdlStorage.Normalize(backup.Memory);
+        if (!EdlStorage.IsSupported(memory))
             throw new InvalidOperationException(
-                "A complete full EDL backup is required before full flash. " + backup.BackupFolder +
-                " is incomplete or unsupported.");
+                $"The full backup has unsupported storage '{backup.Memory}'. Refusing full flash.");
+        await ValidateFullBackupForFlashAsync(backup, null, memory, tables, ct);
+    }
+
+    public async Task ValidateFullBackupForFlashAsync(FullBackupManifest backup, string? expectedProduct,
+        string memory, IReadOnlyList<PartitionTable> tables, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(backup);
         if (tables.Count == 0)
             throw new InvalidOperationException(
-                "No live GPT is available for the full-backup geometry check.");
-        if (!Directory.Exists(backup.BackupFolder))
-            throw new DirectoryNotFoundException(backup.BackupFolder);
+                "No live GPT is available for the full-backup geometry check. Refusing full flash.");
+        if (string.IsNullOrWhiteSpace(backup.BackupFolder))
+            throw new InvalidDataException(
+                "The full backup manifest has no backup folder. Refusing full flash.");
+        var folder = Path.GetFullPath(backup.BackupFolder);
+        await ValidateFullBackupCoreAsync(folder, backup, expectedProduct, memory, tables,
+            allowSavedGptExtras: false, ct);
+    }
 
-        var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    /// <summary>
+    /// Shared, read-only preflight for both the mandatory full-flash rollback backup and
+    /// the full restore path. Nothing here may send a Firehose write command.
+    /// </summary>
+    private async Task<ValidatedFullBackup> ValidateFullBackupCoreAsync(string folder,
+        FullBackupManifest manifest, string? expectedProduct, string memory,
+        IReadOnlyList<PartitionTable> tables, bool allowSavedGptExtras, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        ArgumentNullException.ThrowIfNull(tables);
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+            throw new DirectoryNotFoundException("The full backup folder does not exist: " + folder);
+        folder = Path.GetFullPath(folder);
+
+        if (string.IsNullOrWhiteSpace(manifest.BackupFolder)
+            || !PathsEqual(manifest.BackupFolder, folder))
+            throw new InvalidDataException(
+                "The full backup manifest points to a different folder. Refusing to use it.");
+        if (manifest.FormatVersion != FullBackupManifest.CurrentFormatVersion)
+            throw new InvalidOperationException(
+                $"The full backup uses format {manifest.FormatVersion}; this version requires " +
+                $"format {FullBackupManifest.CurrentFormatVersion}. Create a new full backup.");
+        if (!manifest.IsComplete || (manifest.Errors?.Count ?? 0) > 0)
+            throw new InvalidDataException(
+                "The full backup is marked incomplete. Refusing full flash: " +
+                string.Join(" | ", manifest.Errors ?? []));
+        if (string.IsNullOrWhiteSpace(manifest.Product))
+            throw new InvalidDataException("The full backup manifest has no product. Refusing full flash.");
+        if (expectedProduct is not null
+            && !manifest.Product.Equals(expectedProduct, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"The full backup is for '{manifest.Product}', not '{expectedProduct}'. Refusing full flash.");
+        if (!EdlStorage.IsSupported(manifest.Memory))
+            throw new InvalidDataException(
+                $"The full backup has unsupported storage '{manifest.Memory}'. Refusing full flash.");
+        if (!EdlStorage.Normalize(manifest.Memory).Equals(EdlStorage.Normalize(memory),
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                $"The full backup is for {manifest.Memory} storage, but this session is {memory}. " +
+                "Refusing full flash.");
+
+        var onDisk = LoadBackupManifest(folder)
+                     ?? throw new InvalidDataException(
+                         "backup.json is missing from the full backup folder. Refusing full flash.");
+        if (!JsonSerializer.Serialize(onDisk, JsonOptions)
+                .Equals(JsonSerializer.Serialize(manifest, JsonOptions), StringComparison.Ordinal))
+            throw new InvalidDataException(
+                "The full backup manifest in memory does not match backup.json on disk. " +
+                "Refusing full flash.");
+
+        if (tables.Count == 0)
+            throw new InvalidOperationException("No live GPT is available. Refusing full flash.");
+        var sectorSize = EdlStorage.SectorSize(memory);
+        var livePartitions = tables.SelectMany(t => t.Partitions).ToList();
+        if (livePartitions.Count == 0)
+            throw new InvalidDataException("The live GPT contains no partitions. Refusing full flash.");
+
+        var xmlFiles = manifest.XmlFiles
+                       ?? throw new InvalidDataException("The full backup has no XML records.");
+        var gptFiles = manifest.GptFiles
+                       ?? throw new InvalidDataException("The full backup has no GPT records.");
+        var entries = manifest.Partitions
+                      ?? throw new InvalidDataException("The full backup has no partition records.");
+        var excludedRecords = manifest.ExcludedPartitions
+                              ?? throw new InvalidDataException(
+                                  "The full backup manifest has no explicit excluded-partition list.");
+        if (entries.Count == 0 || manifest.ExpectedPartitions != entries.Count)
+            throw new InvalidDataException(
+                "The full backup manifest does not contain the expected partition set. " +
+                "Refusing full flash.");
+
+        // 1. XML records: exact set, exact names, exact size and SHA-256.
+        var expectedXmlNames = tables.Select(t => $"rawprogram{t.Lun}.xml")
+            .Append("partition.xml")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var seenXmlNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var xml in xmlFiles)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (xml is null || xml.SizeBytes <= 0 || string.IsNullOrWhiteSpace(xml.Sha256))
+                throw new InvalidDataException(
+                    "The full backup has no integrity data for an XML file. Refusing full flash.");
+            var name = Path.GetFileName(xml.File);
+            if (string.IsNullOrWhiteSpace(name) || !name.Equals(xml.File, StringComparison.Ordinal))
+                throw new InvalidDataException(
+                    $"The full backup XML path is not a top-level file name: '{xml.File}'.");
+            if (!(FlashXmlPlanner.IsRawProgramName(name)
+                  || name.Equals("partition.xml", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException(
+                    $"The full backup contains an unexpected XML record: {xml.File}.");
+            if (!seenXmlNames.Add(name))
+                throw new InvalidDataException(
+                    $"The full backup contains a duplicate XML record: {xml.File}.");
+            var path = ResolveBackupPath(folder, xml.File, "XML " + name);
+            await VerifyBackupFileAsync(path, xml.SizeBytes, xml.Sha256, "XML " + name, ct);
+        }
+        if (!seenXmlNames.SetEquals(expectedXmlNames))
+        {
+            var missing = expectedXmlNames.Except(seenXmlNames, StringComparer.OrdinalIgnoreCase);
+            var extra = seenXmlNames.Except(expectedXmlNames, StringComparer.OrdinalIgnoreCase);
+            throw new InvalidDataException(
+                "The full backup XML set does not match the live GPT. Missing: " +
+                string.Join(", ", missing) + "; unexpected: " + string.Join(", ", extra) + ".");
+        }
+
+        // 2. GPT files: primary and backup for exactly the live LUNs, exact size/SHA.
+        var nullableGpt = new Dictionary<int, (BackupFileEntry? Primary, BackupFileEntry? Backup)>();
+        var seenGptFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var gpt in gptFiles)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (gpt is null || gpt.SizeBytes <= 0 || string.IsNullOrWhiteSpace(gpt.Sha256))
+                throw new InvalidDataException(
+                    "The full backup has no integrity data for a GPT file. Refusing full flash.");
+            var name = Path.GetFileName(gpt.File);
+            if (string.IsNullOrWhiteSpace(name) || !name.Equals(gpt.File, StringComparison.Ordinal))
+                throw new InvalidDataException(
+                    $"The full backup GPT path is invalid: '{gpt.File}'.");
+            var primary = Regex.Match(name, @"^gpt_main(\d+)\.bin$", RegexOptions.IgnoreCase);
+            var backup = Regex.Match(name, @"^gpt_backup(\d+)\.bin$", RegexOptions.IgnoreCase);
+            if (!primary.Success && !backup.Success)
+                throw new InvalidDataException(
+                    $"The full backup contains an unexpected GPT file: {name}.");
+            var lun = int.Parse(primary.Success ? primary.Groups[1].Value : backup.Groups[1].Value);
+            if (lun < 0 || lun > 5)
+                throw new InvalidDataException($"The full backup GPT file has invalid LUN {lun}.");
+            var table = tables.FirstOrDefault(t => t.Lun == lun)
+                        ?? throw new InvalidDataException(
+                            $"The full backup contains a GPT for LUN {lun}, which is not live.");
+            var expectedSize = primary.Success
+                ? checked((long)PrimaryGptSectors(memory) * sectorSize)
+                : checked((long)table.BackupGptSectors * sectorSize);
+            if (gpt.SizeBytes != expectedSize)
+                throw new InvalidDataException(
+                    $"{name}: the manifest size {gpt.SizeBytes} does not match the expected " +
+                    $"{expectedSize} bytes for LUN {lun}.");
+            var path = ResolveBackupPath(folder, gpt.File, "GPT " + name);
+            if (!seenGptFiles.Add(path))
+                throw new InvalidDataException(
+                    $"Two full-backup GPT records point to the same file: {gpt.File}.");
+            await VerifyBackupFileAsync(path, expectedSize, gpt.Sha256, "GPT " + name, ct);
+            if (primary.Success)
+            {
+                if (nullableGpt.TryGetValue(lun, out var existing) && existing.Primary is not null)
+                    throw new InvalidDataException(
+                        $"The full backup has duplicate primary GPT data for LUN {lun}.");
+                nullableGpt[lun] = (gpt, existing.Backup);
+            }
+            else
+            {
+                if (nullableGpt.TryGetValue(lun, out var existing) && existing.Backup is not null)
+                    throw new InvalidDataException(
+                        $"The full backup has duplicate backup GPT data for LUN {lun}.");
+                nullableGpt[lun] = (existing.Primary, gpt);
+            }
+        }
+
+        var gptByLun = new Dictionary<int, (BackupFileEntry Primary, BackupFileEntry Backup)>();
+        foreach (var table in tables)
+        {
+            if (!nullableGpt.TryGetValue(table.Lun, out var gpt) || gpt.Primary is null)
+                throw new InvalidDataException(
+                    $"The full backup has no primary GPT for LUN {table.Lun}.");
+            if (gpt.Backup is null)
+                throw new InvalidDataException(
+                    $"The full backup has no backup GPT for LUN {table.Lun}.");
+            gptByLun[table.Lun] = (gpt.Primary, gpt.Backup);
+        }
+        foreach (var lun in nullableGpt.Keys)
+        {
+            if (!tables.Any(t => t.Lun == lun))
+                throw new InvalidDataException(
+                    $"The full backup has a GPT for LUN {lun}, which is not live.");
+        }
+
+        foreach (var table in tables)
+        {
+            ct.ThrowIfCancellationRequested();
+            var gpt = gptByLun[table.Lun];
+            var primaryBytes = await File.ReadAllBytesAsync(
+                ResolveBackupPath(folder, gpt.Primary.File, "GPT " + gpt.Primary.File), ct);
+            var backupBytes = await File.ReadAllBytesAsync(
+                ResolveBackupPath(folder, gpt.Backup.File, "GPT " + gpt.Backup.File), ct);
+            var savedPrimary = GptParser.Parse(primaryBytes, sectorSize, table.Lun);
+            var savedBackup = GptParser.Parse(backupBytes, sectorSize, table.Lun);
+            if (!SameLayout(savedPrimary, savedBackup))
+                throw new InvalidDataException(
+                    $"The full backup primary and backup GPT differ on LUN {table.Lun}.");
+            var live = GptParser.Parse(
+                await File.ReadAllBytesAsync(table.GptFile, ct), sectorSize, table.Lun);
+            var liveByName = live.ToDictionary(p => p.Name, StringComparer.OrdinalIgnoreCase);
+            if (liveByName.Count != live.Count)
+                throw new InvalidDataException(
+                    $"The live GPT on LUN {table.Lun} contains duplicate partition names.");
+            foreach (var saved in savedPrimary)
+            {
+                if (!liveByName.TryGetValue(saved.Name, out var current)
+                    || current.FirstLba != saved.FirstLba
+                    || current.SectorCount != saved.SectorCount
+                    || (!allowSavedGptExtras
+                        && (current.TypeGuid != saved.TypeGuid
+                            || current.UniqueGuid != saved.UniqueGuid
+                            || current.Attributes != saved.Attributes)))
+                    throw new InvalidDataException(
+                        $"The saved GPT on LUN {table.Lun} does not match the live partition " +
+                        $"{saved.Name}. Refusing full flash.");
+            }
+            if (!allowSavedGptExtras)
+            {
+                var savedNames = savedPrimary.Select(p => p.Name)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var missing = live.Where(p => !savedNames.Contains(p.Name))
+                    .Select(p => p.Name).ToList();
+                if (missing.Count > 0)
+                    throw new InvalidDataException(
+                        $"The full backup GPT for LUN {table.Lun} is missing live partitions: " +
+                        string.Join(", ", missing) + ".");
+            }
+            else
+            {
+                var allowedExtras = new[] { "vbmeta_a", "vbmeta_b", "pvmfw_a", "pvmfw_b" };
+                foreach (var saved in savedPrimary)
+                {
+                    if (liveByName.ContainsKey(saved.Name)) continue;
+                    if (!allowedExtras.Contains(saved.Name, StringComparer.OrdinalIgnoreCase))
+                        throw new InvalidDataException(
+                            $"The full backup GPT for LUN {table.Lun} adds unexpected partition " +
+                            $"{saved.Name}. Restore is blocked.");
+                }
+            }
+        }
+
+        // 3. Reject duplicate records and duplicate/aliased files.
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (entry is null)
+                throw new InvalidDataException("The full backup contains an empty partition record.");
+            ValidateBackupEntry(entry, sectorSize);
+            if (string.IsNullOrWhiteSpace(entry.File))
+                throw new InvalidDataException(
+                    $"Partition {entry.Name}: empty backup file path.");
+            if (string.IsNullOrWhiteSpace(entry.Sha256))
+                throw new InvalidDataException(
+                    $"Partition {entry.Name}: the manifest has no SHA-256.");
+            var key = entry.Lun.ToString(CultureInfo.InvariantCulture) + "|" + entry.Name;
+            if (!seenNames.Add(key))
+                throw new InvalidDataException(
+                    $"The full backup contains a duplicate partition record: " +
+                    $"{entry.Name} (LUN {entry.Lun}).");
+            // Resolve early so traversal/symlink errors name this partition.
+            var file = ResolveBackupPath(folder, entry.File, entry.Name);
+            if (!seenFiles.Add(file))
+                throw new InvalidDataException(
+                    $"Two full-backup partition records point to the same file: {entry.File}.");
+        }
+
+        // 4. Every manifest entry must match exactly one live partition.
+        var resolvedPartitions = new List<ResolvedBackupPartition>();
+        foreach (var entry in entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            var table = tables.FirstOrDefault(t => t.Lun == entry.Lun)
+                        ?? throw new InvalidDataException(
+                            $"LUN {entry.Lun} from the full backup is not live. Refusing full flash.");
+            var matches = table.Partitions
+                .Where(p => p.Name.Equals(entry.Name, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (matches.Count != 1)
+                throw new InvalidDataException(
+                    $"Partition {entry.Name} from the full backup must match exactly one live " +
+                    $"partition on LUN {entry.Lun}, found {matches.Count}.");
+            var target = matches[0];
+            if (target.Lun != entry.Lun
+                || target.StartSector != entry.StartSector
+                || target.SectorCount != entry.SectorCount
+                || target.SectorSize != entry.SectorSize)
+                throw new InvalidDataException(
+                    $"Partition {entry.Name} geometry changed since the full backup. " +
+                    "Refusing full flash.");
+            long expectedSize;
+            try
+            {
+                expectedSize = checked((long)entry.SectorCount * entry.SectorSize);
+            }
+            catch (OverflowException ex)
+            {
+                throw new InvalidDataException($"Partition {entry.Name}: size overflow.", ex);
+            }
+            var file = ResolveBackupPath(folder, entry.File, entry.Name);
+            await VerifyBackupFileAsync(file, expectedSize, entry.Sha256, entry.Name, ct);
+            resolvedPartitions.Add(new ResolvedBackupPartition(entry, target, file));
+        }
+
+        // 5. Explicit exclusions: no guessed "missing" partitions.
+        var allowedExclusions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "last_parti", "mindowsesp", "mindowswin", "mindowsdat", "userdata"
         };
-        var backupPartitions = backup.Partitions
-            .Select(p => p.Name)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var live in tables.SelectMany(t => t.Partitions))
+        var excludedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in excludedRecords)
         {
-            if (!excluded.Contains(live.Name) && !backupPartitions.Contains(live.Name))
-                throw new InvalidOperationException(
-                    "The full backup does not contain the live partition '" + live.Name +
-                    "'. Create a new full backup before flashing.");
+            if (string.IsNullOrWhiteSpace(name) || !name.Trim().Equals(name, StringComparison.Ordinal))
+                throw new InvalidDataException(
+                    $"The full backup excluded-partition list contains an invalid name: '{name}'.");
+            if (!allowedExclusions.Contains(name))
+                throw new InvalidDataException(
+                    $"The full backup excludes partition '{name}', which is not a known safe " +
+                    "exclusion. Refusing full flash.");
+            if (!excludedNames.Add(name))
+                throw new InvalidDataException(
+                    $"The full backup excluded-partition list contains a duplicate: {name}.");
+            if (!livePartitions.Any(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException(
+                    $"The full backup excludes partition '{name}', but it is not live.");
         }
+        var coveredNames = resolvedPartitions.Select(p => p.Entry.Name)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var live in livePartitions)
+        {
+            if (excludedNames.Contains(live.Name))
+            {
+                if (coveredNames.Contains(live.Name))
+                    throw new InvalidDataException(
+                        $"Partition {live.Name} is both excluded and present in the full backup.");
+                continue;
+            }
+            if (!coveredNames.Contains(live.Name))
+                throw new InvalidDataException(
+                    $"The full backup does not contain the live partition '{live.Name}' and does " +
+                    "not explicitly exclude it. Create a new full backup before flashing.");
+        }
+        var expectedPartitionCount = livePartitions
+            .Count(p => !excludedNames.Contains(p.Name));
+        if (manifest.ExpectedPartitions != expectedPartitionCount
+            || resolvedPartitions.Count != expectedPartitionCount)
+            throw new InvalidDataException(
+                $"The full backup contains {resolvedPartitions.Count} partitions, but " +
+                $"{expectedPartitionCount} live partitions must be covered. Refusing full flash.");
 
-        var sectorSize = EdlStorage.SectorSize(backup.Memory);
+        // 6. The backup's own XML must match its manifest and the live GPT exactly.
+        // FlashXmlPlanner is intentionally not used here: its firmware rules validate a
+        // complete rawprogram set, while this XML is generated from the backup records
+        // (which may omit excluded data partitions). The backup XML is therefore checked
+        // structurally against the manifest, the backup files and the live GPT instead.
+        var expectedOnDiskXml = tables.Select(t => $"rawprogram{t.Lun}.xml")
+            .Append("partition.xml")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var actualOnDiskXml = Directory.GetFiles(folder, "*.xml", SearchOption.TopDirectoryOnly)
+            .Select(Path.GetFileName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (!actualOnDiskXml.SetEquals(expectedOnDiskXml))
+            throw new InvalidDataException(
+                "The full-backup XML files on disk do not match the expected rawprogram " +
+                "and partition.xml set.");
+        ValidateBackupXmlContent(folder, tables, resolvedPartitions, gptByLun);
+
+        return new ValidatedFullBackup(resolvedPartitions, gptByLun);
+    }
+
+    private static void ValidateBackupXmlContent(string folder, IReadOnlyList<PartitionTable> tables,
+        IReadOnlyList<ResolvedBackupPartition> partitions,
+        IReadOnlyDictionary<int, (BackupFileEntry Primary, BackupFileEntry Backup)> gptByLun)
+    {
+        var byLun = partitions
+            .GroupBy(p => p.Entry.Lun)
+            .ToDictionary(g => g.Key, g => g.ToList());
         foreach (var table in tables)
         {
-            var name = "gpt_main" + table.Lun + ".bin";
-            var entry = backup.GptFiles.FirstOrDefault(g =>
-                g.File.Equals(name, StringComparison.OrdinalIgnoreCase))
-                ?? throw new InvalidOperationException(
-                    $"The full backup has no {name}; refusing full flash.");
-            var path = Path.Combine(backup.BackupFolder, entry.File);
-            if (!File.Exists(path) || new FileInfo(path).Length != entry.SizeBytes)
+            var xmlName = $"rawprogram{table.Lun}.xml";
+            var file = ResolveBackupPath(folder, xmlName, "XML " + xmlName);
+            var document = FlashXmlPlan.Load(file);
+            var programs = document.Descendants("program").ToList();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var expected = byLun.TryGetValue(table.Lun, out var list)
+                ? list
+                : [];
+            var gpt = gptByLun[table.Lun];
+            var expectedSectorSize = checked((int)(gpt.Backup.SizeBytes /
+                                                  (long)table.BackupGptSectors));
+            var expectedPrimarySectors = table.BackupGptSectors + 1;
+            var primarySeen = false;
+            var backupSeen = false;
+            foreach (var program in programs)
+            {
+                var label = (string?)program.Attribute("label");
+                if (string.IsNullOrWhiteSpace(label))
+                    throw new InvalidDataException(
+                        $"{xmlName}: a <program> has no label.");
+                var name = (string?)program.Attribute("filename");
+                if (string.IsNullOrWhiteSpace(name))
+                    throw new InvalidDataException(
+                        $"{xmlName}: <program {label}> has no filename.");
+                var lunAttribute = (string?)program.Attribute("physical_partition_number");
+                if (!int.TryParse(lunAttribute, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                        out var programLun) || programLun != table.Lun)
+                    throw new InvalidDataException(
+                        $"{xmlName}: <program {label}> does not target LUN {table.Lun}.");
+                var sectorSize = FlashXmlPlanner.ExpectedSectorSize(program, file);
+                if (sectorSize != expectedSectorSize)
+                    throw new InvalidDataException(
+                        $"{xmlName}: <program {label}> sector size does not match the live GPT.");
+                var startText = (string?)program.Attribute("start_sector") ?? "";
+                var countText = (string?)program.Attribute("num_partition_sectors");
+                if (!ulong.TryParse(countText, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                        out var count))
+                    throw new InvalidDataException(
+                        $"{xmlName}: <program {label}> has an invalid sector count.");
+
+                if (label.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (primarySeen)
+                        throw new InvalidDataException($"{xmlName}: duplicate PrimaryGPT program.");
+                    primarySeen = true;
+                    if (!name.Equals(gpt.Primary.File, StringComparison.Ordinal))
+                        throw new InvalidDataException(
+                            $"{xmlName}: PrimaryGPT does not use the backed-up " +
+                            $"primary GPT file {gpt.Primary.File}.");
+                    if (!ulong.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                            out var primaryStart) || primaryStart != 0)
+                        throw new InvalidDataException(
+                            $"{xmlName}: PrimaryGPT does not start at sector 0.");
+                    if (count != expectedPrimarySectors)
+                        throw new InvalidDataException(
+                            $"{xmlName}: PrimaryGPT sector count does not match the live GPT.");
+                    continue;
+                }
+                if (label.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (backupSeen)
+                        throw new InvalidDataException($"{xmlName}: duplicate BackupGPT program.");
+                    backupSeen = true;
+                    if (!name.Equals(gpt.Backup.File, StringComparison.Ordinal))
+                        throw new InvalidDataException(
+                            $"{xmlName}: BackupGPT does not use the backed-up " +
+                            $"backup GPT file {gpt.Backup.File}.");
+                    if (!FlashXmlPlan.TryReadSymbolicStart(startText, out var offset)
+                        || offset != table.BackupGptSectors || count != table.BackupGptSectors)
+                        throw new InvalidDataException(
+                            $"{xmlName}: BackupGPT geometry does not match the live GPT.");
+                    continue;
+                }
+
+                if (!seen.Add(label))
+                    throw new InvalidDataException(
+                        $"{xmlName}: duplicate <program> for {label}.");
+                var match = expected
+                    .Where(p => p.Entry.Name.Equals(label, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (match.Count != 1)
+                    throw new InvalidDataException(
+                        $"{xmlName}: XML partition {label} does not match " +
+                        "exactly one full-backup record.");
+                var entry = match[0].Entry;
+                if (!name.Equals(entry.File, StringComparison.Ordinal))
+                    throw new InvalidDataException(
+                        $"{xmlName}: {label} points to '{name}' instead of " +
+                        $"the backed-up image '{entry.File}'.");
+                if (!ulong.TryParse(startText, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                        out var recordStart) || recordStart != entry.StartSector)
+                    throw new InvalidDataException(
+                        $"{xmlName}: {label} start sector does not match " +
+                        "the full-backup record.");
+                if (count != entry.SectorCount)
+                    throw new InvalidDataException(
+                        $"{xmlName}: {label} sector count does not match " +
+                        "the full-backup record.");
+                if (sectorSize != entry.SectorSize)
+                    throw new InvalidDataException(
+                        $"{xmlName}: {label} sector size does not match " +
+                        "the full-backup record.");
+            }
+            if (!primarySeen || !backupSeen)
                 throw new InvalidDataException(
-                    $"The full-backup GPT file is missing or has the wrong size: {entry.File}");
-            if (!(await ComputeSha256Async(path, ct)).Equals(entry.Sha256,
-                    StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException(
-                    $"The full-backup GPT file was modified: {entry.File}");
-            var saved = GptParser.Parse(await File.ReadAllBytesAsync(path, ct), sectorSize, table.Lun);
-            var live = GptParser.Parse(await File.ReadAllBytesAsync(table.GptFile, ct), sectorSize, table.Lun);
-            if (!SameLayout(saved, live))
-                throw new InvalidDataException(
-                    $"The live GPT on LUN {table.Lun} does not match the full backup. " +
-                    "Refusing to flash a package against an unexpected geometry.");
+                    $"{xmlName}: both PrimaryGPT and BackupGPT programs are required.");
+            foreach (var item in expected)
+            {
+                if (!seen.Contains(item.Entry.Name))
+                    throw new InvalidDataException(
+                        $"{xmlName}: the full-backup partition " +
+                        $"{item.Entry.Name} is missing from its rawprogram XML.");
+            }
         }
     }
 }
