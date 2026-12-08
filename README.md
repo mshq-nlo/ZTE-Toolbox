@@ -41,7 +41,7 @@ Grab a build from the [**Releases**](../../releases/latest) page:
 | `ZTE-Toolbox-2.0.0-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
 | `ZTE-Toolbox-2.0.0-single.exe` | One self-contained executable with the whole payload embedded |
 
-The 7z archive has no documentation files: unpack it completely and keep `payload` next to the executable.
+The 7z archive has no root README/CHANGELOG/THIRD-PARTY files (the original payload keeps its three small tool readmes): unpack it completely and keep `payload` next to the executable.
 The single-file build needs no `payload` folder — on first launch it extracts the bundled payload to
 `%LOCALAPPDATA%\ZteToolbox\payload\<version>` and reuses that copy afterward.
 Run either build **as administrator**. The binary payload is not stored in git — it is attached to the release only.
