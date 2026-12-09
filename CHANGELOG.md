@@ -5,6 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [2.0.2] — 2026-12-09
+
+Manual single-partition flashing and a clearer EDL target confirmation. The payload is unchanged; the application version is 2.0.2.
+
+### Added
+
+- **Manual single-partition flash:** the Partitions page can write an image to any partition by its exact live GPT name, including the slot suffix (for example `vendor_a`). The image can be selected in Explorer or typed as a path. The app revalidates LUN, start sector and size against the live GPT, creates a full pre-write backup, writes only the image range and verifies both the image prefix and the untouched tail.
+- **Sparse manual images:** sparse images are structurally and CRC validated, expanded to a temporary raw image, then handled by the same backup and readback path. Malformed, oversized and GPT-targeted writes are refused before any EDL write.
+
+### Changed
+
+- **EDL target confirmation:** the unclear product-code text input is replaced by a checkbox that names the selected model and product, for example `RedMagic 9 Pro (NX769J)`. The dialog is fully localized in English, Russian and Simplified Chinese.
+
+### Tests
+
+- Added 5 regression tests for manual writes, exact slot resolution, sparse expansion, unsafe-image refusal and localization. The suite now has **57 tests**, all passing.
+
 ## [2.0.1] — 2026-12-08
 
 Safety and correctness release for the full-backup, GPT, device-selection and recovery paths. No payload content changed; the application version is 2.0.1.
@@ -98,6 +115,7 @@ First public release: a native C#/WPF replacement for the batch-script toolbox, 
 - Bundled payload: ADB, fastboot, firehose tools, QCN utilities, scrcpy, Magisk 29.0 and per-model EDL programmers.
 - Four offline tests covering the XML flash plan, GPT handling and the unlock/restore flow.
 
+[2.0.2]: ../../releases/tag/v2.0.2
 [2.0.1]: ../../releases/tag/v2.0.1
 [2.0.0]: ../../releases/tag/v2.0.0
 [1.0.0]: ../../releases/tag/v1.0.0

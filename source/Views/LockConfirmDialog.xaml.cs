@@ -7,19 +7,24 @@ namespace ZteToolbox.Views;
 
 public partial class LockConfirmDialog : Window
 {
-    private readonly string _requiredWord;
+    private readonly string? _requiredWord;
 
     private LockConfirmDialog(string title, string message, string checkText, string inputLabel,
-        string confirmText, string cancelText, string requiredWord)
+        string confirmText, string cancelText, string? requiredWord)
     {
         InitializeComponent();
-        _requiredWord = requiredWord;
+        _requiredWord = string.IsNullOrWhiteSpace(requiredWord) ? null : requiredWord;
         TitleText.Text = title;
         MessageText.Text = message;
         StockCheck.Content = checkText;
         InputLabel.Text = inputLabel;
         ConfirmButton.Content = confirmText;
         CancelButton.Content = cancelText;
+        if (_requiredWord is null)
+        {
+            InputLabel.Visibility = Visibility.Collapsed;
+            ConfirmInput.Visibility = Visibility.Collapsed;
+        }
         Loaded += OnLoaded;
     }
 
@@ -28,6 +33,16 @@ public partial class LockConfirmDialog : Window
     {
         var dialog = new LockConfirmDialog(title, message, checkText, inputLabel, confirmText,
             cancelText, requiredWord);
+        if (owner is not null && !ReferenceEquals(owner, dialog) && owner.IsVisible)
+            dialog.Owner = owner;
+        return dialog.ShowDialog() == true;
+    }
+
+    public static bool Show(Window? owner, string title, string message, string checkText,
+        string confirmText, string cancelText)
+    {
+        var dialog = new LockConfirmDialog(title, message, checkText, "", confirmText,
+            cancelText, null);
         if (owner is not null && !ReferenceEquals(owner, dialog) && owner.IsVisible)
             dialog.Owner = owner;
         return dialog.ShowDialog() == true;
@@ -47,7 +62,8 @@ public partial class LockConfirmDialog : Window
             });
 
         UpdateState();
-        ConfirmInput.Focus();
+        if (ConfirmInput.Visibility == Visibility.Visible) ConfirmInput.Focus();
+        else StockCheck.Focus();
     }
 
     private void ConfirmationStateChanged(object sender, RoutedEventArgs e) => UpdateState();
@@ -58,8 +74,9 @@ public partial class LockConfirmDialog : Window
     private void UpdateState()
     {
         ConfirmButton.IsEnabled = StockCheck.IsChecked == true
-                                  && string.Equals(ConfirmInput.Text.Trim(), _requiredWord,
-                                      StringComparison.Ordinal);
+                                  && (_requiredWord is null
+                                      || string.Equals(ConfirmInput.Text.Trim(), _requiredWord,
+                                          StringComparison.Ordinal));
     }
 
     private void Confirm_Click(object sender, RoutedEventArgs e)

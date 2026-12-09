@@ -63,7 +63,12 @@ internal static class Program
             ("Partition journal blocks writes and recovers", RecoveryAndBackupTests.PartitionJournalBlocksAndRecoversAsync),
             ("Partition journal rejects a tampered backup", RecoveryAndBackupTests.PartitionJournalRejectsTamperedBackupAsync),
             ("Partition journal corrupt state blocks writes", RecoveryAndBackupTests.PartitionJournalCorruptStateBlocksWritesAsync),
-            ("Partition journal state transitions", RecoveryAndBackupTests.PartitionJournalStateTransitionsAsync)
+            ("Partition journal state transitions", RecoveryAndBackupTests.PartitionJournalStateTransitionsAsync),
+            ("Manual partition write preserves the tail and backs up", ManualPartitionTests.PartialWritePreservesTailAndBacksUpAsync),
+            ("Manual partition write expands a sparse image", ManualPartitionTests.SparseImageIsExpandedBeforeWriteAsync),
+            ("Manual partition write requires the exact slot name", ManualPartitionTests.ExactSlotNameIsRequiredAsync),
+            ("Manual partition write rejects unsafe images", ManualPartitionTests.UnsafeImagesAreRejectedBeforeWriteAsync),
+            ("Manual partition and EDL confirmation localization", DeviceUiTests.ManualPartitionLocalizationAsync)
         };
 
         var failures = 0;

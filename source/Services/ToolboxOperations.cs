@@ -527,6 +527,41 @@ public sealed class ToolboxOperations
         }
     }
 
+    public async Task WriteManualPartitionAsync(EdlSession session, ToolboxModel model,
+        PartitionLocation partition, string image, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(partition);
+        if (partition.Name.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase)
+            || partition.Name.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "Writing the GPT through the manual partition flow is not allowed. " +
+                "Use the dedicated GPT/slot tools so both GPT copies stay consistent.");
+        string? expanded = null;
+        try
+        {
+            if (EdlService.IsSparse(image))
+            {
+                var expandedImage = Path.Combine(session.WorkDirectory, $"manual_{Guid.NewGuid():N}.img");
+                expanded = expandedImage;
+                var source = image;
+                await Task.Run(() => SparseImage.ExpandToFile(source, expandedImage, ct), ct);
+                image = expandedImage;
+            }
+
+            var current = await ResolveCurrentPartitionAsync(session, partition, ct);
+            await WritePartitionAsync(session, current, image, ct, model);
+        }
+        finally
+        {
+            if (expanded is not null)
+            {
+                try { File.Delete(expanded); } catch { }
+            }
+        }
+    }
+
     public static FlashXmlPlan BuildFlashPlan(string folder, string memory, bool requireAllLuns) =>
         FlashXmlPlanner.Build(folder, memory, requireAllLuns);
 

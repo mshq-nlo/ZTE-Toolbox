@@ -6,12 +6,12 @@
 
 **A native C#/WPF reimplementation of the Chinese «中兴家族工具箱» — no BAT wrappers, no console windows, no bundled shell scripts.**
 
-[![Version](https://img.shields.io/badge/version-2.0.1-5E5CE6?style=flat-square)](../../releases/latest)
+[![Version](https://img.shields.io/badge/version-2.0.2-5E5CE6?style=flat-square)](../../releases/latest)
 [![Based on](https://img.shields.io/badge/based_on-ZTE_Family_Toolbox_1.3.1-30B0C7?style=flat-square)](#what-changed-in-200)
 [![Platform](https://img.shields.io/badge/platform-Windows_10%2F11_x64-0078D4?style=flat-square)](#edl-9008-requirements)
 [![.NET](https://img.shields.io/badge/.NET-10-512BD4?style=flat-square)](https://dotnet.microsoft.com/)
 [![License](https://img.shields.io/badge/license-MIT-2EA44F?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-52%2F52_passing-2EA44F?style=flat-square)](#tests)
+[![Tests](https://img.shields.io/badge/tests-57%2F57_passing-2EA44F?style=flat-square)](#tests)
 
 [Download](#download) · [Screenshots](#screenshots) · [Supported models](#supported-models) · [Build](#build-from-source) · [Changelog](CHANGELOG.md)
 
@@ -38,8 +38,8 @@ Grab a build from the [**Releases**](../../releases/latest) page:
 
 | File | Contents |
 |---|---|
-| `ZTE-Toolbox-2.0.1-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
-| `ZTE-Toolbox-2.0.1-single.exe` | One self-contained executable with the whole payload embedded |
+| `ZTE-Toolbox-2.0.2-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
+| `ZTE-Toolbox-2.0.2-single.exe` | One self-contained executable with the whole payload embedded |
 
 The 7z archive has no root README/CHANGELOG/THIRD-PARTY files (the original payload keeps its three small tool readmes): unpack it completely and keep `payload` next to the executable.
 The single-file build needs no `payload` folder — on first launch it extracts the bundled payload to
@@ -80,6 +80,20 @@ Run either build **as administrator**. The binary payload is not stored in git �
 </table>
 
 <sub>All screenshots were taken on a real RedMagic 9 (NX769J) running REDMAGIC OS 11.0.4 MR1 EU, Android 16.</sub>
+
+---
+
+## What changed in 2.0.2
+
+2.0.2 adds manual flashing of a single partition and replaces the unclear EDL product-code prompt with a physical-check confirmation. The payload content is unchanged. All **57 offline tests** pass; EDL and partition writes were exercised only through the offline fake EDL harness.
+
+| Area | Change |
+|---|---|
+| **Manual partition flash** | The Partitions page can write an image to any partition by its exact live GPT label, including the slot suffix (for example `vendor_a` or `vendor_b`). Select the image in Explorer or type its full path. |
+| **Sparse images** | Sparse images are structurally and CRC validated, expanded to a temporary raw image, then handled by the same backup and readback path. |
+| **Write safety** | Before writing, the app re-reads the live GPT and revalidates the LUN, start sector, sector count and sector size. It creates a complete backup of the original partition, writes the image at the start, verifies the written prefix and verifies that the remaining tail is untouched. GPT targets, empty files, malformed sparse images and oversized images are refused before any write. |
+| **EDL confirmation** | The dialog no longer asks for a product code that EDL cannot report. It now uses a checkbox that names the selected model and product, for example `RedMagic 9 Pro (NX769J)`, and still refuses to continue until it is checked. |
+| **Localization** | The new partition form, validation messages and the EDL confirmation are translated into English, Russian and Simplified Chinese. |
 
 ---
 
@@ -230,7 +244,7 @@ A wrong variant does not unlock anything, but it can leave the phone on a themed
 | **Firmware variant** | Read, back up and patch the branded-edition identifier in `ztecfg` |
 | **EDL full flash** | Extract ZIP/7z packages, flash every `rawprogram*.xml`, reboot |
 | **Recovery** | Flash TWRP, boot it temporarily, inject recovery into boot on recovery-less devices |
-| **Partitions** | Read GPT, dump a partition to an image, write an image, wipe partitions |
+| **Partitions** | Read GPT, dump a partition to an image, write a selected partition, flash any partition by its exact GPT name (with slot), wipe partitions |
 | **Backup & restore** | Full EDL raw backup of every readable partition, plus a flashable XML + image set |
 | **Slot manager** | Detect the active A/B slot via ADB, fastboot or EDL; switch through fastboot, `bootctl` or GPT |
 | **QCN / modem** | Back up and restore QCN, reboot into diagnostic mode |
@@ -351,8 +365,13 @@ PASS  Partition journal blocks writes and recovers
 PASS  Partition journal rejects a tampered backup
 PASS  Partition journal corrupt state blocks writes
 PASS  Partition journal state transitions
+PASS  Manual partition write preserves the tail and backs up
+PASS  Manual partition write expands a sparse image
+PASS  Manual partition write requires the exact slot name
+PASS  Manual partition write rejects unsafe images
+PASS  Manual partition and EDL confirmation localization
 
-52/52 tests passed.
+57/57 tests passed.
 ```
 
 The tests need `source\payload` (or `source\..\build\payload`). Create a junction if your payload lives elsewhere:
@@ -431,7 +450,7 @@ payload/
 **You are responsible for your own device.** This tool writes bootloaders, partitions and modem configuration.
 
 - Make a full EDL backup before any write operation. A full flash now refuses to start without a complete, hash-verified backup of the connected device.
-- Verify the exact model, region and firmware package. EDL cannot report the product code, so the app asks you to type the exact product before opening the programmer.
+- Verify the exact model, region and firmware package. EDL cannot report the product code, so the app asks you to confirm the selected model with a physical-check checkbox before opening the programmer.
 - Never flash a package or boot image built for another model.
 - Never unplug USB or power off during EDL reads/writes.
 - Keep the safety backup until the phone boots normally.

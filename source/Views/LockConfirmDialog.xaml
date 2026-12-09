@@ -44,7 +44,13 @@
 
                 <CheckBox x:Name="StockCheck" Grid.Row="2" Style="{StaticResource AppleSwitch}"
                           Margin="0,18,0,0" Checked="ConfirmationStateChanged" Unchecked="ConfirmationStateChanged"
-                          HorizontalAlignment="Left" />
+                          HorizontalAlignment="Left">
+                    <CheckBox.ContentTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding}" TextWrapping="Wrap" MaxWidth="405" LineHeight="18" />
+                        </DataTemplate>
+                    </CheckBox.ContentTemplate>
+                </CheckBox>
 
                 <TextBlock x:Name="InputLabel" Grid.Row="3" Style="{StaticResource BodyText}"
                            Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,16,0,6" />

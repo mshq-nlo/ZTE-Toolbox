@@ -37,6 +37,8 @@ public sealed class MainViewModel : ObservableObject
     private PartitionLocation? _selectedPartition;
     private bool _includeUserData;
     private string _partitionStatus = "";
+    private string _manualPartitionName = "";
+    private string _manualPartitionImage = "";
     private string _lastAutoProduct = "";
     private string _driverServiceState = "unknown";
     private bool _testSigningEnabled;
@@ -87,7 +89,7 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<PartitionLocation> Partitions { get; } = [];
     public ObservableCollection<LogEntry> Logs => _s.Log.Entries;
     public string LogFolder => _s.Log.LogDirectory;
-    public string ApplicationVersion => "2.0.1";
+    public string ApplicationVersion => "2.0.2";
 
     public DeviceSnapshot Device
     {
@@ -350,6 +352,18 @@ public sealed class MainViewModel : ObservableObject
             OnPropertyChanged(nameof(HasSelectedPartition));
             OnPropertyChanged(nameof(SelectedPartitionText));
         }
+    }
+
+    public string ManualPartitionName
+    {
+        get => _manualPartitionName;
+        set => SetProperty(ref _manualPartitionName, value);
+    }
+
+    public string ManualPartitionImage
+    {
+        get => _manualPartitionImage;
+        set => SetProperty(ref _manualPartitionImage, value);
     }
 
     public bool IncludeUserData
@@ -1158,12 +1172,11 @@ public sealed class MainViewModel : ObservableObject
                     "Physically check the phone and its box before continuing. A wrong model can " +
                     "hard-brick the device. Nothing has been written to the phone yet.",
                     model.ShortName, model.Product, target.Name, target.InstanceId),
-                L("edl.confirmTargetCheck",
-                    "I physically verified that the connected phone is this exact model."),
-                L("edl.confirmTargetInput", "Type the product code to confirm:"),
+                _s.Localization.Format("edl.confirmTargetCheck",
+                    "I physically verified that the connected phone is {0} ({1}).",
+                    model.ShortName, model.Product),
                 L("edl.confirmTargetButton", "Continue to EDL"),
-                L("common.cancel", "Cancel"),
-                model.Product);
+                L("common.cancel", "Cancel"));
             if (!confirmed) throw new OperationCanceledException();
             _edlConfirmations.Confirm(model.Product, target.TargetKey);
         }
@@ -1862,6 +1875,135 @@ public sealed class MainViewModel : ObservableObject
             var current = await _s.Operations.ResolveCurrentPartitionAsync(session, part, ct);
             await _s.Operations.WriteUserPartitionAsync(session, model, current, file, ct);
             PartitionStatus = L("partition.writeDone", "Written: ") + current.Name;
+            MessageBox.Show(L("partition.rebootHint", "Partition written. Reboot the phone to apply the change."),
+                L("op.writePartition", "Write partition"), MessageBoxButton.OK, MessageBoxImage.Information);
+        });
+    }
+
+    public void BrowseManualPartitionImage()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = L("partition.manualPickImage", "Select an image for the partition"),
+            Filter = "Image files (*.img;*.bin)|*.img;*.bin|All files (*.*)|*.*",
+            InitialDirectory = Directory.Exists(_s.Settings.Current.LastImageFolder ?? "")
+                ? _s.Settings.Current.LastImageFolder : null
+        };
+        if (dialog.ShowDialog() != true) return;
+        ManualPartitionImage = dialog.FileName;
+        _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(dialog.FileName);
+        _s.Settings.Save();
+    }
+
+    public Task WriteManualPartitionAsync()
+    {
+        var requestedName = ManualPartitionName.Trim();
+        var image = ManualPartitionImage.Trim().Trim('"');
+        if (requestedName.Length == 0)
+        {
+            MessageBox.Show(L("partition.manualMissingName",
+                    "Enter the exact partition name, for example vendor_a or vendor_b."),
+                L("partition.manualTitle", "Flash a single partition"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+        if (requestedName.Any(char.IsWhiteSpace))
+        {
+            MessageBox.Show(L("partition.manualBadName",
+                    "The partition name cannot contain spaces. Enter the exact GPT label, for example vendor_a."),
+                L("partition.manualTitle", "Flash a single partition"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+        if (image.Length == 0)
+        {
+            MessageBox.Show(L("partition.manualMissingImage",
+                    "Select an image file or enter its full path."),
+                L("partition.manualTitle", "Flash a single partition"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+
+        string fullPath;
+        try { fullPath = Path.GetFullPath(image); }
+        catch
+        {
+            MessageBox.Show(L("partition.manualMissingImage",
+                    "Select an image file or enter its full path."),
+                L("partition.manualTitle", "Flash a single partition"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+        if (!File.Exists(fullPath))
+        {
+            MessageBox.Show(_s.Localization.Format("partition.manualImageNotFound",
+                    "Image file not found:\n{0}", fullPath),
+                L("partition.manualTitle", "Flash a single partition"),
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return Task.CompletedTask;
+        }
+        var imageInfo = new FileInfo(fullPath);
+        var isSparse = EdlService.IsSparse(fullPath);
+        long imageSize;
+        if (isSparse)
+        {
+            try { imageSize = SparseImage.Validate(fullPath).ExpandedSize; }
+            catch (Exception ex)
+            {
+                MessageBox.Show(_s.Localization.Format("partition.manualSparse",
+                        "The sparse image is invalid:\n{0}", ex.Message),
+                    L("partition.manualTitle", "Flash a single partition"),
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return Task.CompletedTask;
+            }
+        }
+        else imageSize = imageInfo.Length;
+        if (imageSize == 0)
+        {
+            MessageBox.Show(L("partition.manualEmptyImage", "The selected image is empty."),
+                L("partition.manualTitle", "Flash a single partition"),
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return Task.CompletedTask;
+        }
+
+        return ExecuteAsync(L("partition.manualTitle", "Flash a single partition"), async ct =>
+        {
+            var model = RequireModel();
+            var session = await OpenEdlSessionAsync(model, ct);
+            SetStatus(L("partition.manualReading", "Reading the live partition table..."));
+            var tables = await _s.Operations.ReadPartitionMapAsync(session, ct);
+            var part = ToolboxOperations.FindPartition(tables, requestedName)
+                ?? throw new InvalidOperationException(_s.Localization.Format(
+                    "partition.manualNotFound",
+                    "Partition '{0}' was not found in the live GPT. Enter the exact name with its slot, for example vendor_a or vendor_b.",
+                    requestedName));
+            if (part.Name.Equals("PrimaryGPT", StringComparison.OrdinalIgnoreCase)
+                || part.Name.Equals("BackupGPT", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(L("partition.manualGptRefused",
+                    "Writing the GPT through the manual partition flow is not allowed. Use the dedicated GPT or slot tools."));
+            if (imageSize > part.SizeBytes)
+                throw new InvalidOperationException(_s.Localization.Format(
+                    "partition.manualTooLarge",
+                    "Image is {0} bytes, but partition {1} is only {2} bytes. Choose a smaller image or the correct partition.",
+                    imageSize, part.Name, part.SizeBytes));
+
+            var confirmText = _s.Localization.Format("partition.manualConfirm",
+                "Write {0} to partition {1}?\n\nLUN: {2}\nStart sector: {3}\nPartition size: {4}\nImage size: {5} bytes\n\nA complete pre-write backup of the partition will be created first. A wrong image can hard-brick the phone.",
+                Path.GetFileName(fullPath), part.Name, part.Lun, part.StartSector, part.SizeText, imageSize);
+            if (isSparse)
+                confirmText += "\n\n" + _s.Localization.Format("partition.manualSparseExpanded",
+                    "The sparse image will be expanded to {0} bytes before writing.", imageSize);
+            if (imageSize < part.SizeBytes)
+                confirmText += "\n\n" + L("partition.manualPartialWarning",
+                    "The image is smaller than the partition. It will be written at the start; the remaining bytes will stay unchanged.");
+            if (!Confirm(L("op.writePartition", "Write partition"), confirmText, destructive: true))
+                throw new OperationCanceledException();
+
+            await _s.Operations.WriteManualPartitionAsync(session, model, part, fullPath, ct);
+            _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(fullPath);
+            _s.Settings.Save();
+            ManualPartitionName = part.Name;
+            PartitionStatus = L("partition.writeDone", "Written: ") + part.Name;
             MessageBox.Show(L("partition.rebootHint", "Partition written. Reboot the phone to apply the change."),
                 L("op.writePartition", "Write partition"), MessageBoxButton.OK, MessageBoxImage.Information);
         });

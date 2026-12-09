@@ -39,6 +39,80 @@ public static class SparseImage
 
     public static long GetExpandedSize(string file) => Validate(file).ExpandedSize;
 
+    public static void ExpandToFile(string source, string destination, CancellationToken ct = default)
+    {
+        var info = Validate(source);
+        try
+        {
+            using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read,
+                CopyBufferSize, FileOptions.SequentialScan);
+            var header = new byte[28];
+            ReadExactly(input, header);
+            var fileHeaderSize = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(8));
+            var chunkHeaderSize = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(10));
+            var totalChunks = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(20));
+            if (fileHeaderSize > 28) SkipExactly(input, fileHeaderSize - 28, input.Length);
+
+            using var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None,
+                CopyBufferSize, FileOptions.SequentialScan);
+            var chunkHeader = new byte[chunkHeaderSize];
+            var buffer = new byte[CopyBufferSize];
+            var value = new byte[4];
+            long written = 0;
+            for (var index = 0u; index < totalChunks; index++)
+            {
+                ct.ThrowIfCancellationRequested();
+                ReadExactly(input, chunkHeader);
+                var type = BinaryPrimitives.ReadUInt16LittleEndian(chunkHeader);
+                var chunkBlocks = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.AsSpan(4));
+                var totalSize = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader.AsSpan(8));
+                var dataSize = (long)totalSize - chunkHeaderSize;
+                var expanded = checked((long)chunkBlocks * info.BlockSize);
+                switch (type)
+                {
+                    case Raw:
+                        CopyExactly(input, output, dataSize, buffer);
+                        written = checked(written + expanded);
+                        break;
+                    case Fill:
+                        ReadExactly(input, value);
+                        for (var offset = 0L; offset < expanded; offset += buffer.Length)
+                        {
+                            var count = (int)Math.Min(expanded - offset, buffer.Length);
+                            for (var i = 0; i < count; i++)
+                                buffer[i] = value[(offset + i) % 4];
+                            output.Write(buffer, 0, count);
+                        }
+                        written = checked(written + expanded);
+                        break;
+                    case DontCare:
+                        Array.Clear(buffer);
+                        for (var offset = 0L; offset < expanded; offset += buffer.Length)
+                        {
+                            var count = (int)Math.Min(expanded - offset, buffer.Length);
+                            output.Write(buffer, 0, count);
+                        }
+                        written = checked(written + expanded);
+                        break;
+                    case Crc32:
+                        ReadExactly(input, value);
+                        break;
+                    default:
+                        throw new InvalidDataException($"Sparse chunk {index} has unsupported type 0x{type:X4}.");
+                }
+            }
+
+            if (written != info.ExpandedSize)
+                throw new InvalidDataException(
+                    $"Sparse image expanded to {written} bytes, expected {info.ExpandedSize}.");
+        }
+        catch
+        {
+            try { File.Delete(destination); } catch { }
+            throw;
+        }
+    }
+
     public static SparseImageInfo Validate(string file)
     {
         var structural = Scan(file, verifyCrc: false);
@@ -170,6 +244,17 @@ public static class SparseImage
             Crc32Verified = verifyCrc && crcChunks > 0,
             Crc32CoversAllBlocks = crcChunks > 0 && lastCrcBlock == totalBlocks
         };
+    }
+
+    private static void CopyExactly(Stream input, Stream output, long count, byte[] buffer)
+    {
+        while (count > 0)
+        {
+            var want = (int)Math.Min(count, buffer.Length);
+            ReadExactly(input, buffer.AsSpan(0, want));
+            output.Write(buffer, 0, want);
+            count -= want;
+        }
     }
 
     private static uint ReadAndCrc(Stream stream, long count, byte[] buffer, uint crc)

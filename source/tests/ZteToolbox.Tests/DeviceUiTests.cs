@@ -226,6 +226,36 @@ public static class DeviceUiTests
         return Task.CompletedTask;
     }
 
+    public static Task ManualPartitionLocalizationAsync()
+    {
+        foreach (var key in new[]
+                 {
+                     "edl.confirmTargetTitle", "edl.confirmTargetText", "edl.confirmTargetCheck",
+                     "edl.confirmTargetButton", "partition.manualTitle", "partition.manualText",
+                     "partition.manualNameLabel", "partition.manualImageLabel", "partition.manualBrowse",
+                     "partition.manualWrite", "partition.manualHint", "partition.manualMissingName",
+                     "partition.manualBadName", "partition.manualMissingImage",
+                     "partition.manualImageNotFound", "partition.manualEmptyImage",
+                     "partition.manualSparse", "partition.manualSparseExpanded",
+                     "partition.manualReading", "partition.manualNotFound",
+                     "partition.manualGptRefused", "partition.manualTooLarge",
+                     "partition.manualConfirm", "partition.manualPartialWarning",
+                     "partition.manualPickImage"
+                 })
+            RequireKey(key);
+
+        TestAssert.True(Text("ru", "edl.confirmTargetCheck").Contains("физически",
+                StringComparison.Ordinal),
+            "RU EDL confirmation asks for a physical check");
+        TestAssert.False(Text("ru", "edl.confirmTargetText").Contains("Введите код продукта",
+                StringComparison.Ordinal),
+            "RU EDL confirmation no longer asks for a product code");
+        TestAssert.True(Text("ru", "partition.manualHint").Contains("vendor_a",
+                StringComparison.Ordinal),
+            "RU manual flash explains the exact slot name");
+        return Task.CompletedTask;
+    }
+
     public static Task LockRefusalsAsync()
     {
         var refusal = DeviceUiGuard.CheckAdbLockPreconditions("orange", "0", false, "");
