@@ -778,6 +778,52 @@ echo __ZTE_END__
             "Qualcomm 9008 was not found as a COM port. Check the USB cable and install the QDLoader driver.");
     }
 
+    /// <summary>
+    /// Finds the single USB PnP container that owns an interface whose USB serial
+    /// exactly equals the ADB serial. This is what ties an ADB target to a DIAG
+    /// COM port; a count of one ADB and one COM is not accepted as proof.
+    /// </summary>
+    public string? GetUsbContainerForSerial(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return null;
+        var devices = new List<PnpDeviceNode>();
+        var comPorts = new List<PnpComPort>();
+        try
+        {
+            EnumeratePnpDevices(devices, comPorts, message => _log.Trace("ports", message));
+        }
+        catch (Exception ex)
+        {
+            _log.Trace("ports", "SetupAPI enumeration failed: " + ex.Message);
+            return null;
+        }
+        return SelectContainerForSerial(devices, serial);
+    }
+
+    public static string? SelectContainerForSerial(IEnumerable<PnpDeviceNode> devices,
+        string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return null;
+        var wanted = serial.Trim();
+        var containers = devices
+            .Where(device => IsUsbInstanceWithSerial(device.InstanceId, wanted))
+            .Select(device => device.ContainerId)
+            .Where(container => container != Guid.Empty)
+            .Distinct()
+            .ToList();
+        return containers.Count == 1 ? containers[0].ToString("D") : null;
+    }
+
+    private static bool IsUsbInstanceWithSerial(string instanceId, string serial)
+    {
+        if (string.IsNullOrWhiteSpace(instanceId)
+            || !instanceId.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var split = instanceId.LastIndexOf('\\');
+        if (split < 0 || split + 1 >= instanceId.Length) return false;
+        return instanceId[(split + 1)..].Equals(serial, StringComparison.OrdinalIgnoreCase);
+    }
+
     public IReadOnlyList<PortInfo> GetPorts()
     {
         var devices = new List<PnpDeviceNode>();
@@ -948,6 +994,8 @@ echo __ZTE_END__
                     ? (string.IsNullOrWhiteSpace(device.Description) ? device.InstanceId : device.Description)
                     : device.FriendlyName,
                 InstanceId = device.InstanceId,
+                ContainerId = device.ContainerId == Guid.Empty ? "" : device.ContainerId.ToString("D"),
+                MappingSource = selected is not null ? source : ambiguous ? "ambiguous" : "none",
                 IsQualcomm = true,
                 IsEdl = edl,
                 IsDiag = diag,

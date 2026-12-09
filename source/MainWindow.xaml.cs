@@ -199,6 +199,7 @@ public partial class MainWindow : Window
         Add("flash", "Group.Flash", "\uE896", "#0A84FF");
         Add("recovery", "Group.Flash", "\uE777", "#34C759");
         Add("partition", "Group.Flash", "\uE8B7", "#FF9F0A");
+        Add("manualflash", "Group.Flash", "\uE896", "#FF9F0A");
         Add("backup", "Group.Flash", "\uE74E", "#5856D6");
         Add("slot", "Group.Flash", "\uE8AB", "#30B0C7");
 
@@ -323,6 +324,7 @@ public partial class MainWindow : Window
         "flash" => new FlashView(),
         "recovery" => new RecoveryView(),
         "partition" => new PartitionView(),
+        "manualflash" => new ManualFlashView(),
         "backup" => new BackupView(),
         "slot" => new SlotView(),
         "qcn" => new QcnView(),

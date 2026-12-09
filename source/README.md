@@ -1,6 +1,6 @@
 # ZTE Family Toolbox — Native Windows Edition
 
-Version 1.0.0 · Windows 10/11 x64 · Administrator required
+Version 2.0.3 · Windows 10/11 x64 · Administrator required
 
 This is a native C#/WPF replacement for the original ZTE Family Toolbox 1.2.8-beta2. It does not launch or wrap the original `.bat` scripts. ADB, fastboot, EDL, QCN and the bundled payload tools are called directly by the application.
 
@@ -30,7 +30,8 @@ Supported UI languages: **简体中文 (default), English, Русский**. Cha
 | Magisk root | Read boot via ADB or EDL, patch with Magisk, flash patched boot through fastboot/ADB/EDL, install Magisk APK |
 | EDL full flash | Extract ZIP/7z packages, flash every `rawprogram*.xml` in a firmware folder, reboot |
 | Recovery | Flash TWRP/recovery image, boot it temporarily, inject recovery into boot on recovery-less devices |
-| Partitions | Read GPT, read selected partition to an image, write an image to a partition, wipe selected partitions |
+| Partitions | Read GPT, read selected partition to an image, write a selected partition, wipe selected partitions |
+| Flash any partition | Write a raw or sparse image to one exact live GPT partition, with a pre-write backup, exact range/readback checks and an image candidate picker |
 | Backup & restore | Full EDL raw backup of all readable partitions, flashable XML + images, full restore |
 | Slot manager | Detect current A/B slot via ADB, fastboot or EDL; switch active slot via fastboot, `bootctl` or GPT |
 | QCN / modem | Back up and restore QCN, reboot to diagnostic mode |
@@ -103,6 +104,16 @@ The app shows the current test-signing/Secure Boot state and asks before changin
 
 **No physical phone was available during development.** The UI, navigation, dialogs, countdowns, language switching, model database and detection parsers were tested with synthetic data and Windows UI automation. Real ADB/fastboot/EDL/QCN operations, spoofed bootloader properties and actual firmware flashing were not validated on hardware.
 
+All **80 offline tests** use a fake EDL/process runner. They prove application logic, validation order, journal transitions and failure handling, but they do **not** prove the semantics of the real bundled `fh_loader.exe` or Firehose. In particular, partial `rawprogram` writes, readback of the written prefix, preservation of the untouched tail, Full Restore recovery between the two GPT writes, and Full Flash rollback after a real cable pull still require a hardware smoke test on a non-critical, recoverable test device. Do not run those experiments on your only phone.
+
+Recommended hardware smoke-test plan:
+
+1. On a test device, flash one small non-critical partition and confirm the written prefix and the untouched tail by an independent readback.
+2. Interrupt Full Restore between PrimaryGPT and BackupGPT, then reconnect and verify that recovery restores both copies before other steps.
+3. Interrupt Full Flash during a batch, reconnect, and verify the explicitly confirmed rollback from the pre-flash backup, including both GPT copies.
+4. Repeat the rollback and GPT recovery with a different test device to confirm that identity and backup binding reject it.
+5. Record the real `fh_loader` version and exit output; fake-runner success is not a substitute.
+
 Therefore:
 
 - Treat every destructive operation as unverified until you test it on a non-critical device.
@@ -145,7 +156,7 @@ Published output is under:
 bin\Release\net10.0-windows\win-x64\publish\
 ```
 
-The compact release contains only `ZteToolbox.exe`, the `payload` folder and `README.md`. The single-file exe unpacks its native .NET runtime components into the user's temporary folder on first start; `payload` stays beside the exe. Keep the exe and `payload` together.
+The compact release contains only `ZteToolbox.exe`, the `payload` folder and `LICENSE`; the single-file build embeds the payload. The 7z build unpacks its native .NET runtime beside the exe and needs the `payload` folder kept next to it. The single-file exe extracts its embedded payload into `%LOCALAPPDATA%\ZteToolbox\payload\<version>` on first start.
 
 ## 10. Third-party components
 

@@ -45,6 +45,17 @@ public sealed class TestEnvironment : IDisposable
         Operations = new ToolboxOperations(Paths, Log, Adb, Fastboot, Edl, Gpt, Magisk, Process);
     }
 
+    public static DestructiveOperationIdentity Identity(string product = "NX769J", string tag = "A") =>
+        new()
+        {
+            SchemeVersion = DeviceIdentityService.CurrentSchemeVersion,
+            TokenSha256 = DeviceIdentityService.Hash($"test-device|{product}|{tag}"),
+            Source = "test",
+            Confidence = "verified",
+            Verified = true,
+            Product = product
+        };
+
     public EdlSession NewSession()
     {
         var work = Path.Combine(Root, "work-" + Guid.NewGuid().ToString("N"));

@@ -30,10 +30,12 @@ public static class ManualPartitionTests
         var write = env.Process.Writes.Single(w => w.Label == "vendor_a");
         TestAssert.Equal(part.Lun, write.Lun, "manual write uses the live LUN");
         TestAssert.Equal(part.StartSector, write.StartSector, "manual write uses the live start sector");
-        TestAssert.Equal(part.SectorCount, write.Sectors, "manual write uses the whole partition range");
+        TestAssert.Equal((ulong)(payload.Length / part.SectorSize), write.Sectors,
+            "manual write sends exactly the image sector count, not the whole partition");
 
-        var stored = env.Process.WrittenPartitions[(part.Lun, part.StartSector, part.SectorCount)];
-        TestAssert.Equal((long)part.SizeBytes, stored.LongLength, "manual write covers the full partition");
+        var stored = env.Process.ReadVirtual(part.Lun, part.StartSector, part.SectorCount,
+            part.SectorSize);
+        TestAssert.Equal((long)part.SizeBytes, stored.LongLength, "readback covers the full partition");
         TestAssert.True(stored.AsSpan(0, payload.Length).SequenceEqual(payload),
             "manual write stores the image at the start of the partition");
         TestAssert.True(stored.AsSpan(payload.Length).ToArray()
@@ -46,6 +48,46 @@ public static class ManualPartitionTests
             "pre-write backup covers the whole partition");
         TestAssert.True(File.Exists(backups[0] + ".sha256"),
             "pre-write backup has a SHA-256 sidecar");
+    }
+
+    public static async Task SectorBoundaryWritesAreExactAsync()
+    {
+        using var env = new TestEnvironment(GptSynthetic.Create(
+            ("vendor_a", 1200, 1255)));
+        var session = env.NewSession();
+        var model = env.LoadRedMagic9();
+        var tables = await env.Operations.ReadPartitionMapAsync(session, None);
+        var part = ToolboxOperations.FindPartition(tables, "vendor_a")
+                   ?? throw new InvalidOperationException("vendor_a is missing from the synthetic GPT.");
+
+        var oneSector = Enumerable.Repeat((byte)0x11, part.SectorSize).ToArray();
+        var onePath = WriteImage(env.Root, "vendor-one-sector.img", oneSector);
+        await env.Operations.WriteManualPartitionAsync(session, model, part, onePath, None);
+        var oneWrite = env.Process.Writes.Last();
+        TestAssert.Equal(1UL, oneWrite.Sectors, "a one-sector image writes exactly one sector");
+        var afterOne = env.Process.ReadVirtual(part.Lun, part.StartSector, part.SectorCount,
+            part.SectorSize);
+        TestAssert.True(afterOne.AsSpan(part.SectorSize).ToArray()
+                .All(value => value == (byte)(0x40 + part.Lun)),
+            "a one-sector partial write leaves the rest of the partition untouched");
+
+        var exact = Enumerable.Repeat((byte)0x22, checked((int)part.SizeBytes)).ToArray();
+        var exactPath = WriteImage(env.Root, "vendor-exact.img", exact);
+        await env.Operations.WriteManualPartitionAsync(session, model, part, exactPath, None);
+        var exactWrite = env.Process.Writes.Last();
+        TestAssert.Equal(part.SectorCount, exactWrite.Sectors,
+            "an exact-size image writes the full partition sector count");
+        TestAssert.True(env.Process.ReadVirtual(part.Lun, part.StartSector, part.SectorCount,
+                part.SectorSize).SequenceEqual(exact),
+            "an exact-size write stores every byte");
+
+        var writes = env.Process.Writes.Count;
+        var unaligned = WriteImage(env.Root, "vendor-unaligned.img", new byte[part.SectorSize + 1]);
+        await TestAssert.ThrowsAsync<InvalidDataException>(
+            () => env.Operations.WriteManualPartitionAsync(session, model, part, unaligned, None),
+            "an image one byte past a sector boundary is refused before Firehose");
+        TestAssert.Equal(writes, env.Process.Writes.Count,
+            "an unaligned image performs no EDL write");
     }
 
     public static async Task SparseImageIsExpandedBeforeWriteAsync()
@@ -64,7 +106,8 @@ public static class ManualPartitionTests
 
         await env.Operations.WriteManualPartitionAsync(session, model, part, sparse, None);
 
-        var stored = env.Process.WrittenPartitions[(part.Lun, part.StartSector, part.SectorCount)];
+        var stored = env.Process.ReadVirtual(part.Lun, part.StartSector, part.SectorCount,
+            part.SectorSize);
         TestAssert.True(stored.AsSpan(0, payload.Length).SequenceEqual(payload),
             "a sparse image is expanded before the manual write");
         TestAssert.True(stored.AsSpan(payload.Length).ToArray()
@@ -117,10 +160,61 @@ public static class ManualPartitionTests
             () => env.Operations.WriteManualPartitionAsync(session, model, part, oversized, None),
             "an oversized image is refused");
 
+        var oversizedSparse = WriteSparseRawImage(env.Root, "too-large.sparse.img",
+            new byte[part.SizeBytes + part.SectorSize]);
+        await TestAssert.ThrowsAsync<InvalidOperationException>(
+            () => env.Operations.WriteManualPartitionAsync(session, model, part, oversizedSparse, None),
+            "a sparse image larger than the live target is refused before expansion");
+        TestAssert.Equal(0, env.Process.Writes.Count,
+            "an oversized sparse image performs no EDL write");
+
         var invalidSparse = WriteImage(env.Root, "sparse.img", [0x3A, 0xFF, 0x26, 0xED, 0, 0, 0, 0]);
         await TestAssert.ThrowsAsync<InvalidDataException>(
             () => env.Operations.WriteManualPartitionAsync(session, model, part, invalidSparse, None),
             "a malformed sparse image is refused");
+
+        var payload = WriteImage(env.Root, "payload.bin",
+            [.. "CrAU"u8, .. new byte[4092]]);
+        await TestAssert.ThrowsAsync<InvalidDataException>(
+            () => env.Operations.WriteManualPartitionAsync(session, model, part, payload, None),
+            "a payload.bin package is refused");
+
+        var zip = WriteImage(env.Root, "firmware.bin",
+            [.. "PK\x03\x04"u8, .. new byte[4092]]);
+        await TestAssert.ThrowsAsync<InvalidDataException>(
+            () => env.Operations.WriteManualPartitionAsync(session, model, part, zip, None),
+            "a renamed ZIP archive is refused");
+
+        var sevenZip = WriteImage(env.Root, "firmware.7z",
+            [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, .. new byte[4090]]);
+        await TestAssert.ThrowsAsync<InvalidDataException>(
+            () => env.Operations.WriteManualPartitionAsync(session, model, part, sevenZip, None),
+            "a 7z archive is refused");
+
+        var tar = new byte[4096];
+        "ustar"u8.CopyTo(tar.AsSpan(257));
+        var tarPath = WriteImage(env.Root, "firmware.tar.bin", tar);
+        await TestAssert.ThrowsAsync<InvalidDataException>(
+            () => env.Operations.WriteManualPartitionAsync(session, model, part, tarPath, None),
+            "a TAR archive is refused");
+
+        var xml = WriteImage(env.Root, "rawprogram.bin",
+            [.. "<?xml version=\"1.0\"?><data/>"u8, .. new byte[4000]]);
+        await TestAssert.ThrowsAsync<InvalidDataException>(
+            () => env.Operations.WriteManualPartitionAsync(session, model, part, xml, None),
+            "an XML file is refused");
+
+        var super = WriteImage(env.Root, "super.img",
+            [0x67, 0x44, 0x6C, 0x61, .. new byte[4092]]);
+        await TestAssert.ThrowsAsync<InvalidDataException>(
+            () => env.Operations.WriteManualPartitionAsync(session, model, part, super, None),
+            "a raw dynamic super container is refused");
+
+        var sparseSuper = WriteSparseRawImage(env.Root, "super.sparse.img",
+            [0x67, 0x44, 0x6C, 0x61, .. new byte[GptSynthetic.SectorSize - 4]]);
+        await TestAssert.ThrowsAsync<InvalidDataException>(
+            () => env.Operations.WriteManualPartitionAsync(session, model, part, sparseSuper, None),
+            "a sparse dynamic super container is refused");
 
         TestAssert.Equal(0, env.Process.Writes.Count,
             "rejected images perform no EDL write");

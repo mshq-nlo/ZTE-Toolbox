@@ -6,12 +6,12 @@
 
 **A native C#/WPF reimplementation of the Chinese «中兴家族工具箱» — no BAT wrappers, no console windows, no bundled shell scripts.**
 
-[![Version](https://img.shields.io/badge/version-2.0.2-5E5CE6?style=flat-square)](../../releases/latest)
+[![Version](https://img.shields.io/badge/version-2.0.3-5E5CE6?style=flat-square)](../../releases/latest)
 [![Based on](https://img.shields.io/badge/based_on-ZTE_Family_Toolbox_1.3.1-30B0C7?style=flat-square)](#what-changed-in-200)
 [![Platform](https://img.shields.io/badge/platform-Windows_10%2F11_x64-0078D4?style=flat-square)](#edl-9008-requirements)
 [![.NET](https://img.shields.io/badge/.NET-10-512BD4?style=flat-square)](https://dotnet.microsoft.com/)
 [![License](https://img.shields.io/badge/license-MIT-2EA44F?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-57%2F57_passing-2EA44F?style=flat-square)](#tests)
+[![Tests](https://img.shields.io/badge/tests-80%2F80_passing-2EA44F?style=flat-square)](#tests)
 
 [Download](#download) · [Screenshots](#screenshots) · [Supported models](#supported-models) · [Build](#build-from-source) · [Changelog](CHANGELOG.md)
 
@@ -38,8 +38,8 @@ Grab a build from the [**Releases**](../../releases/latest) page:
 
 | File | Contents |
 |---|---|
-| `ZTE-Toolbox-2.0.2-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
-| `ZTE-Toolbox-2.0.2-single.exe` | One self-contained executable with the whole payload embedded |
+| `ZTE-Toolbox-2.0.3-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
+| `ZTE-Toolbox-2.0.3-single.exe` | One self-contained executable with the whole payload embedded |
 
 The 7z archive has no root README/CHANGELOG/THIRD-PARTY files (the original payload keeps its three small tool readmes): unpack it completely and keep `payload` next to the executable.
 The single-file build needs no `payload` folder — on first launch it extracts the bundled payload to
@@ -83,13 +83,29 @@ Run either build **as administrator**. The binary payload is not stored in git �
 
 ---
 
-## What changed in 2.0.2
+## What changed in 2.0.3
 
-2.0.2 adds manual flashing of a single partition and replaces the unclear EDL product-code prompt with a physical-check confirmation. The payload content is unchanged. All **57 offline tests** pass; EDL and partition writes were exercised only through the offline fake EDL harness.
+2.0.3 is a safety and recovery release. It adds operation-level journals for full flash, full restore and QCN restore, binds backups to a physical device, fixes the sector range used for partial images and adds image-based partition suggestions. It also adds recovery for an interrupted GPT transaction, a confirmed rollback of an interrupted full flash, bounded sparse validation and a separate **Flash any partition** page. The payload content is unchanged. All **80 offline tests** pass.
+
+The 2.0.3 write paths were exercised only through the offline fake EDL/process harness. Partial-image semantics of the real bundled `fh_loader.exe`, real Firehose behaviour, recovery after a physical cable pull and the new GPT/rollback recovery paths have **not** been verified on a phone in this build environment.
 
 | Area | Change |
 |---|---|
-| **Manual partition flash** | The Partitions page can write an image to any partition by its exact live GPT label, including the slot suffix (for example `vendor_a` or `vendor_b`). Select the image in Explorer or type its full path. |
+| **Operation journals** | Full flash, full restore and QCN restore now have separate atomic journals. A started write leaves `write-started` or `recovery-required`; a corrupt, unknown-version or unfinished journal blocks new destructive operations. "Tool reported success" is kept separate from content readback. |
+| **Safe full-restore resume** | Resume re-checks the same physical device, model, inputs, live GPT and geometry, then skips only partitions whose live readback already equals the backup SHA-256. Both GPT copies are written and verified as one transaction. |
+| **GPT split recovery (P0-1)** | If a disconnect happens between the PrimaryGPT and BackupGPT writes, resume uses the geometry and both source files from the verified journal instead of trusting the inconsistent live GPT. It restores both copies, reads both back and only then continues the remaining restore. |
+| **Full-flash rollback (P0-2)** | A `recovery-required` full flash can be rolled back only from its exact pre-flash backup, on the same verified physical device after rechecking manifest, images, GPT files and geometry. The rollback has its own journal and readback verification; the original journal is marked `rolled-back` only after success. |
+| **Physical backup identity** | Full backup manifest format 4 stores a hashed, versioned physical-device fingerprint. A backup from another phone of the same model is not accepted as this phone's rollback point. Device-specific NV/calibration partitions are excluded when identity is unverified, and the backup UI lists every excluded category. |
+| **QCN restore** | QCN restore records `qcn-restore-journal.json` before QCNTool starts, requires the rollback QCN and its hash, and binds the ADB serial to one DIAG COM through the same PnP ContainerId and instance; count-only or ambiguous multi-port mappings are refused. After a restart, recovery rechecks the phone, DIAG mapping and rollback hash before offering a separately confirmed rollback. Success is labelled `tool-reported; content not read back`. |
+| **Partial image range** | The Firehose XML now receives the image size in sectors, not the whole GPT partition. Unaligned, empty and oversized images are refused before backup or write; readback verifies both the written prefix and the untouched tail. |
+| **Sparse header checksum** | The Android sparse `image_checksum` is verified by streaming CRC32 over RAW/FILL/DONT_CARE data. Structural validity, header checksum, CRC chunks and content verification are reported separately. |
+| **Manual write policy** | Manual writes classify the exact live GPT label as normal, boot chain, device-specific or GPT metadata. Sensitive writes require the exact label to be typed, a full-size image and a valid backup; device-specific writes also require matching physical identity. GPT writes stay blocked in the manual flow. |
+| **Image suggestions** | A bounded LRU analyzer recognizes boot, vendor_boot, vbmeta, sparse, ext4/F2FS/EROFS, super and package files, ranks live GPT candidates with visible reasons, and never starts a write. A file fingerprint invalidates stale candidates, A/B boot images without an explicit slot never get High confidence, size-only matches stay Low, and LZ4 is reported as unsupported rather than guessed. Magiskboot runs only for boot-like images, with timeout, size limit and temp cleanup. |
+| **Cancellation** | Cancellation during GPT reading or full backup is propagated instead of being recorded as a missing LUN or an incomplete backup. |
+
+| Area | Change |
+|---|---|
+| **Manual partition flash** | The separate **Flash any partition** page can write an image to any partition by its exact live GPT label, including the slot suffix (for example `vendor_a` or `vendor_b`). Pick the live partition from the list or type the name, then select the image in Explorer or type its full path. |
 | **Sparse images** | Sparse images are structurally and CRC validated, expanded to a temporary raw image, then handled by the same backup and readback path. |
 | **Write safety** | Before writing, the app re-reads the live GPT and revalidates the LUN, start sector, sector count and sector size. It creates a complete backup of the original partition, writes the image at the start, verifies the written prefix and verifies that the remaining tail is untouched. GPT targets, empty files, malformed sparse images and oversized images are refused before any write. |
 | **EDL confirmation** | The dialog no longer asks for a product code that EDL cannot report. It now uses a checkbox that names the selected model and product, for example `RedMagic 9 Pro (NX769J)`, and still refuses to continue until it is checked. |
@@ -244,7 +260,8 @@ A wrong variant does not unlock anything, but it can leave the phone on a themed
 | **Firmware variant** | Read, back up and patch the branded-edition identifier in `ztecfg` |
 | **EDL full flash** | Extract ZIP/7z packages, flash every `rawprogram*.xml`, reboot |
 | **Recovery** | Flash TWRP, boot it temporarily, inject recovery into boot on recovery-less devices |
-| **Partitions** | Read GPT, dump a partition to an image, write a selected partition, flash any partition by its exact GPT name (with slot), wipe partitions |
+| **Partitions** | Read GPT, dump a partition to an image, write a selected partition, wipe partitions |
+| **Flash any partition** | Write a raw or sparse image to one exact live GPT partition, with a pre-write backup, exact range/readback checks and a candidate picker |
 | **Backup & restore** | Full EDL raw backup of every readable partition, plus a flashable XML + image set |
 | **Slot manager** | Detect the active A/B slot via ADB, fastboot or EDL; switch through fastboot, `bootctl` or GPT |
 | **QCN / modem** | Back up and restore QCN, reboot into diagnostic mode |
@@ -332,6 +349,18 @@ PASS  Variant table parses and patches ztecfg at offset 4320
 PASS  Sparse parser validates chunks and rejects trailing bytes
 PASS  Variant flag treats zero and truncated data as unproven
 PASS  QCN backup identity gates restore
+PASS  QCN restore journal blocks on interrupted writes
+PASS  QCN cancellation leaves a recoverable journal
+PASS  Safety policy classifies GPT labels
+PASS  Device identity is stable and physically bound
+PASS  Generic serials and conflicting containers are rejected
+PASS  Destructive operation journal lifecycle
+PASS  Latest backup requires the same physical device
+PASS  Image analysis classifies and ranks candidates
+PASS  Image analysis handles magiskboot failures
+PASS  Image analysis rejects payload packages and cancellation
+PASS  Image analysis invalidates its fingerprint and bounded cache
+PASS  Image analysis keeps size-only/LZ4 suggestions safe
 PASS  Device UI: reboot gating P1-1
 PASS  Device UI: direct unlock wording P1-2
 PASS  Device UI: EDL to fastboot reconfirmation P1-4
@@ -343,15 +372,19 @@ PASS  Embedded payload wrong hash/size rejected
 PASS  Unobserved task exception logged
 PASS  PnP COM mapping is device-bound
 PASS  Sparse CRC is verified across all blocks
+PASS  Sparse expanded-size limit and cancellation
 PASS  BackupGPT UFS symbolic offset
 PASS  BackupGPT eMMC symbolic offset
 PASS  BackupGPT table geometry
 PASS  GPT image exact sizes
 PASS  GPT image CRC validation
 PASS  Primary and backup GPT mismatch
+PASS  Full flash journal uses actual XML ranges
 PASS  XML programs must match the GPT
 PASS  Firmware symlink escape is rejected
 PASS  Full backup preflight accepts a verified backup
+PASS  Full flash rejects a different physical device
+PASS  Full flash rejects an old backup format
 PASS  Full backup preflight rejects a missing image
 PASS  Full backup preflight rejects a tampered image
 PASS  Full backup preflight rejects a wrong-size image
@@ -365,13 +398,19 @@ PASS  Partition journal blocks writes and recovers
 PASS  Partition journal rejects a tampered backup
 PASS  Partition journal corrupt state blocks writes
 PASS  Partition journal state transitions
+PASS  Full restore journal resumes after a failed write
+PASS  Full restore recovers a torn GPT transaction
+PASS  Full flash rollback restores the verified backup
+PASS  Full restore cancellation after a write requires recovery
+PASS  Full restore resume rejects a different device
 PASS  Manual partition write preserves the tail and backs up
+PASS  Manual partition write enforces exact sector boundaries
 PASS  Manual partition write expands a sparse image
 PASS  Manual partition write requires the exact slot name
 PASS  Manual partition write rejects unsafe images
 PASS  Manual partition and EDL confirmation localization
 
-57/57 tests passed.
+80/80 tests passed.
 ```
 
 The tests need `source\payload` (or `source\..\build\payload`). Create a junction if your payload lives elsewhere:
@@ -459,7 +498,7 @@ payload/
 - A corrupt or incomplete pending-recovery marker blocks every destructive operation until it is resolved; it is never deleted automatically.
 - Slot switching journals the original primary and backup GPT of every affected LUN and rolls all of them back if one write fails.
 - Full flash validates the live GPT, requires the complete backup, hashes the whole XML/image set immediately before Firehose, and verifies the GPT again after flashing.
-- QCN restore requires a sidecar hash and a matching product/serial token; an unverified import is a separate, explicit risk confirmation.
+- QCN restore requires a sidecar hash, a rollback QCN bound to the same physical phone, and a DIAG COM mapped to the ADB serial through PnP; an unverified import is a separate, explicit risk confirmation.
 - QCN restore, FRP/efisp clearing, slot switching and bootloader locking are the riskiest operations.
 - The bundled QDLoader test certificate is pinned by SHA-256 and shown before import; remove it from both Windows stores with the driver page when finished.
 

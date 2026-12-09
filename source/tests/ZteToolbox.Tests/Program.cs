@@ -31,6 +31,18 @@ internal static class Program
             ("Sparse parser validates chunks and rejects trailing bytes", SparseImageAsync),
             ("Variant flag treats zero and truncated data as unproven", VariantEmptyAsync),
             ("QCN backup identity gates restore", QcnIdentityAsync),
+            ("QCN restore journal blocks on interrupted writes", QcnOperationJournalAsync),
+            ("QCN cancellation leaves a recoverable journal", QcnCancellationLeavesRecoveryAsync),
+            ("Safety policy classifies GPT labels", SafetyIdentityJournalTests.PolicyClassificationAsync),
+            ("Device identity is stable and physically bound", SafetyIdentityJournalTests.DeviceIdentityStabilityAsync),
+            ("Generic serials and conflicting containers are rejected", SafetyIdentityJournalTests.SerialAndContainerAmbiguityAsync),
+            ("Destructive operation journal lifecycle", SafetyIdentityJournalTests.DestructiveJournalLifecycleAsync),
+            ("Latest backup requires the same physical device", SafetyIdentityJournalTests.FindLatestBackupRequiresSameDeviceAsync),
+            ("Image analysis classifies and ranks candidates", ImageAnalyzerTests.ClassificationAndCandidatesAsync),
+            ("Image analysis handles magiskboot failures", ImageAnalyzerTests.MagiskbootVendorBootAndFailureAsync),
+            ("Image analysis rejects payload packages and cancellation", ImageAnalyzerTests.PayloadAndCancellationAsync),
+            ("Image analysis invalidates its fingerprint and bounded cache", ImageAnalyzerTests.FingerprintInvalidationAndEvictionAsync),
+            ("Image analysis keeps size-only/LZ4 suggestions safe", ImageAnalyzerTests.SizeOnlyAndLz4SafetyAsync),
             ("Device UI: reboot gating P1-1", DeviceUiTests.RebootGatingAsync),
             ("Device UI: direct unlock wording P1-2", DeviceUiTests.DirectUnlockWordingAsync),
             ("Device UI: EDL to fastboot reconfirmation P1-4", DeviceUiTests.CrossModeConfirmationAsync),
@@ -42,15 +54,20 @@ internal static class Program
             ("Unobserved task exception logged", EmbeddedPayloadTests.UnobservedExceptionLoggingAsync),
             ("PnP COM mapping is device-bound", PnpSparseTests.PnpPortMappingAsync),
             ("Sparse CRC is verified across all blocks", PnpSparseTests.SparseCrcVerificationAsync),
+            ("Sparse expanded-size limit and cancellation", PnpSparseTests.SparseLimitsAndCancellationAsync),
             ("BackupGPT UFS symbolic offset", FlashGptTests.BackupGptUfsSymbolicOffsetAsync),
             ("BackupGPT eMMC symbolic offset", FlashGptTests.BackupGptEmmcSymbolicOffsetAsync),
             ("BackupGPT table geometry", FlashGptTests.BackupGptTableGeometryAsync),
             ("GPT image exact sizes", FlashGptTests.GptImageSizesAsync),
             ("GPT image CRC validation", FlashGptTests.GptImageCrcAsync),
             ("Primary and backup GPT mismatch", FlashGptTests.GptPrimaryBackupMismatchAsync),
+            ("Full flash journal uses actual XML ranges", FlashGptTests.FullFlashJournalUsesXmlRangesAsync),
             ("XML programs must match the GPT", FlashGptTests.XmlProgramMustMatchGptAsync),
+            ("Multiple XML files journal every program", FlashGptTests.MultipleXmlAndEraseAsync),
             ("Firmware symlink escape is rejected", FlashGptTests.FirmwareSymlinkEscapeAsync),
             ("Full backup preflight accepts a verified backup", RecoveryAndBackupTests.FullFlashPreflightAcceptsVerifiedBackupAsync),
+            ("Full flash rejects a different physical device", RecoveryAndBackupTests.FullFlashRejectsDifferentDeviceIdentityAsync),
+            ("Full flash rejects an old backup format", RecoveryAndBackupTests.FullFlashRejectsOldBackupFormatAsync),
             ("Full backup preflight rejects a missing image", RecoveryAndBackupTests.FullFlashRejectsMissingImageBeforeWriteAsync),
             ("Full backup preflight rejects a tampered image", RecoveryAndBackupTests.FullFlashRejectsTamperedImageBeforeWriteAsync),
             ("Full backup preflight rejects a wrong-size image", RecoveryAndBackupTests.FullFlashRejectsWrongSizeImageBeforeWriteAsync),
@@ -64,7 +81,13 @@ internal static class Program
             ("Partition journal rejects a tampered backup", RecoveryAndBackupTests.PartitionJournalRejectsTamperedBackupAsync),
             ("Partition journal corrupt state blocks writes", RecoveryAndBackupTests.PartitionJournalCorruptStateBlocksWritesAsync),
             ("Partition journal state transitions", RecoveryAndBackupTests.PartitionJournalStateTransitionsAsync),
+            ("Full restore journal resumes after a failed write", RecoveryAndBackupTests.FullRestoreJournalResumesAsync),
+            ("Full restore recovers a torn GPT transaction", RecoveryAndBackupTests.FullRestoreRecoversTornGptAsync),
+            ("Full flash rollback restores the verified backup", RecoveryAndBackupTests.FullFlashRollbackRestoresVerifiedBackupAsync),
+            ("Full restore cancellation after a write requires recovery", RecoveryAndBackupTests.FullRestoreCancellationLeavesRecoveryAsync),
+            ("Full restore resume rejects a different device", RecoveryAndBackupTests.FullRestoreResumeRejectsDifferentIdentityAsync),
             ("Manual partition write preserves the tail and backs up", ManualPartitionTests.PartialWritePreservesTailAndBacksUpAsync),
+            ("Manual partition write enforces exact sector boundaries", ManualPartitionTests.SectorBoundaryWritesAreExactAsync),
             ("Manual partition write expands a sparse image", ManualPartitionTests.SparseImageIsExpandedBeforeWriteAsync),
             ("Manual partition write requires the exact slot name", ManualPartitionTests.ExactSlotNameIsRequiredAsync),
             ("Manual partition write rejects unsafe images", ManualPartitionTests.UnsafeImagesAreRejectedBeforeWriteAsync),
@@ -372,7 +395,8 @@ internal static class Program
         var model = env.LoadRedMagic9();
         var session = env.NewSession();
         var manifest = await env.Operations.BackupAllAsync(
-            session, model, "b", includeUserData: false, null, CancellationToken.None);
+            session, model, "b", includeUserData: false, null, CancellationToken.None,
+            TestEnvironment.Identity());
         TestAssert.True(manifest.IsComplete, "backup is complete");
         TestAssert.Equal(manifest.Partitions.Count, manifest.ExpectedPartitions, "expected partition count");
         TestAssert.True(manifest.GptFiles.Count > 0, "GPT files are hashed");
@@ -386,7 +410,7 @@ internal static class Program
         env.Process.Writes.Clear();
         await TestAssert.ThrowsAsync<InvalidDataException>(() =>
                 env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true,
-                    null, CancellationToken.None),
+                    null, CancellationToken.None, TestEnvironment.Identity()),
             "tampered full backup must be rejected");
         TestAssert.Equal(0, env.Process.Writes.Count, "no write happens before full backup validation");
     }
@@ -397,7 +421,8 @@ internal static class Program
         var model = env.LoadRedMagic9();
         var session = env.NewSession();
         var manifest = await env.Operations.BackupAllAsync(
-            session, model, "b", includeUserData: false, null, CancellationToken.None);
+            session, model, "b", includeUserData: false, null, CancellationToken.None,
+            TestEnvironment.Identity());
         manifest.Partitions[0].File = "../escape.img";
         File.WriteAllText(Path.Combine(manifest.BackupFolder, "backup.json"),
             JsonSerializer.Serialize(manifest, new JsonSerializerOptions
@@ -409,7 +434,7 @@ internal static class Program
         env.Process.Writes.Clear();
         await TestAssert.ThrowsAsync<InvalidDataException>(() =>
                 env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true,
-                    null, CancellationToken.None),
+                    null, CancellationToken.None, TestEnvironment.Identity()),
             "path traversal in a full backup must be rejected");
         TestAssert.Equal(0, env.Process.Writes.Count, "no write happens before path validation");
     }
@@ -421,11 +446,12 @@ internal static class Program
         var model = env.LoadRedMagic9();
         var session = env.NewSession();
         var manifest = await env.Operations.BackupAllAsync(
-            session, model, "b", includeUserData: false, null, CancellationToken.None);
+            session, model, "b", includeUserData: false, null, CancellationToken.None,
+            TestEnvironment.Identity());
 
         env.Process.Writes.Clear();
         await env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true,
-            null, CancellationToken.None);
+            null, CancellationToken.None, TestEnvironment.Identity());
         TestAssert.True(env.Process.Writes.Any(w => w.Label == "PrimaryGPT"), "GPT was rewritten");
         TestAssert.True(env.Process.Writes.Count > 0, "full restore produced writes");
     }
@@ -727,7 +753,8 @@ internal static class Program
         var folder = Path.Combine(env.Root, "qcn");
         Directory.CreateDirectory(folder);
         var file = Path.Combine(folder, "NX769J.qcn");
-        var identity = new QcnDeviceIdentity("NX769J", "SERIAL-12345");
+        var identity = new QcnDeviceIdentity("NX769J", "SERIAL-12345", "CONTAINER-ABC",
+            "USB-INSTANCE-SERIAL-12345");
         await env.Qcn.BackupAsync(7, file, identity);
         TestAssert.True(File.Exists(file), "QCN backup file exists");
 
@@ -740,22 +767,190 @@ internal static class Program
             "QCN serial is stored as a SHA-256 token");
 
         var rollback = Path.Combine(folder, "rollback.qcn");
+        await env.Qcn.BackupAsync(7, rollback, identity);
         var same = await env.Qcn.RestoreAsync(7, file,
-            new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback),
+            new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback,
+                TargetVerifier: SameQcnTarget),
             CancellationToken.None);
         TestAssert.True(same.IdentityVerified, "a matching serial proves the QCN identity");
         TestAssert.False(same.ContentVerified, "QCN content readback is reported as not performed");
 
         await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
                 env.Qcn.RestoreAsync(7, file,
-                    new QcnRestoreOptions(new QcnDeviceIdentity("NX769J", "OTHER"),
-                        AllowUnverifiedImport: false, rollback), CancellationToken.None),
+                    new QcnRestoreOptions(new QcnDeviceIdentity("NX769J", "OTHER", "CONTAINER-OTHER", "USB-INSTANCE-OTHER"),
+                        AllowUnverifiedImport: false, rollback, TargetVerifier: SameQcnTarget), CancellationToken.None),
             "a different serial is refused without an explicit override");
 
+        var otherRollback = Path.Combine(folder, "rollback-other.qcn");
+        await env.Qcn.BackupAsync(7, otherRollback, new QcnDeviceIdentity("NX769J", "OTHER", "CONTAINER-OTHER", "USB-INSTANCE-OTHER"));
         var unverified = await env.Qcn.RestoreAsync(7, file,
-            new QcnRestoreOptions(new QcnDeviceIdentity("NX769J", "OTHER"),
-                AllowUnverifiedImport: true, rollback), CancellationToken.None);
+            new QcnRestoreOptions(new QcnDeviceIdentity("NX769J", "OTHER", "CONTAINER-OTHER", "USB-INSTANCE-OTHER"),
+                AllowUnverifiedImport: true, otherRollback, TargetVerifier: SameQcnTarget), CancellationToken.None);
         TestAssert.False(unverified.IdentityVerified, "an override stays unverified");
+    }
+
+    private static Task<QcnVerifiedTarget> SameQcnTarget(int port, QcnDeviceIdentity expected,
+        CancellationToken ct) => Task.FromResult(new QcnVerifiedTarget(port, expected));
+
+    private static int CountQcnWrites(TestEnvironment env) => env.Process.Commands.Count(command =>
+        Path.GetFileName(command.FileName).Equals("QCNTool.exe", StringComparison.OrdinalIgnoreCase)
+        && command.Arguments.Count > 0 && command.Arguments[0] == "-w");
+
+    private static async Task QcnCancellationLeavesRecoveryAsync()
+    {
+        using var env = new TestEnvironment();
+        var folder = Path.Combine(env.Root, "qcn-cancel");
+        Directory.CreateDirectory(folder);
+        var file = Path.Combine(folder, "NX769J.qcn");
+        var rollback = Path.Combine(folder, "rollback.qcn");
+        var identity = new QcnDeviceIdentity("NX769J", "SERIAL-12345", "CONTAINER-ABC",
+            "USB-INSTANCE-SERIAL-12345");
+        await env.Qcn.BackupAsync(7, file, identity);
+        await env.Qcn.BackupAsync(7, rollback, identity);
+
+        env.Process.CancelQcnWrite = true;
+        await TestAssert.ThrowsAsync<OperationCanceledException>(() =>
+                env.Qcn.RestoreAsync(7, file,
+                    new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback,
+                        TargetVerifier: SameQcnTarget), CancellationToken.None),
+            "a cancelled QCN write is reported as cancellation");
+        var store = new QcnOperationJournalStore(env.Paths.BackupRoot);
+        var failed = store.GetState();
+        TestAssert.True(failed.Status == QcnOperationStatus.RecoveryRequired,
+            "a cancelled QCN write leaves a recovery-required journal");
+        TestAssert.True(failed.BlocksDestructiveWrites,
+            "a cancelled QCN write blocks destructive work");
+
+        env.Process.CancelQcnWrite = false;
+        await env.Qcn.RecoverRollbackAsync(7, failed.Journal!, identity, CancellationToken.None);
+        var recovered = store.GetState();
+        TestAssert.True(recovered.Status == QcnOperationStatus.CompletedToolReported,
+            "the QCN rollback is reported as tool-completed, not readback-verified");
+        TestAssert.False(recovered.BlocksDestructiveWrites,
+            "the validated QCN rollback unblocks destructive work");
+    }
+
+    private static async Task QcnOperationJournalAsync()
+    {
+        using var env = new TestEnvironment();
+        var folder = Path.Combine(env.Root, "qcn");
+        Directory.CreateDirectory(folder);
+        var file = Path.Combine(folder, "NX769J.qcn");
+        var rollback = Path.Combine(folder, "rollback.qcn");
+        var identity = new QcnDeviceIdentity("NX769J", "SERIAL-12345", "CONTAINER-ABC",
+            "USB-INSTANCE-SERIAL-12345");
+        await env.Qcn.BackupAsync(7, file, identity);
+        await env.Qcn.BackupAsync(7, rollback, identity);
+
+        var result = await env.Qcn.RestoreAsync(7, file,
+            new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback,
+                TargetVerifier: SameQcnTarget),
+            CancellationToken.None);
+        TestAssert.True(result.IdentityVerified, "QCN restore identity is verified");
+        TestAssert.False(result.ContentVerified, "QCN NV readback stays unverified");
+
+        var store = new QcnOperationJournalStore(env.Paths.BackupRoot);
+        var completed = store.GetState();
+        TestAssert.True(completed.Status == QcnOperationStatus.CompletedToolReported,
+            "a successful QCN write ends at completed-tool-reported, not verified");
+        TestAssert.False(completed.BlocksDestructiveWrites,
+            "a completed QCN tool report does not block later work");
+        TestAssert.Equal(64, completed.Journal!.RollbackSha256.Length,
+            "the pre-restore QCN backup is hashed in the journal");
+        TestAssert.Equal(64, completed.Journal.Identity!.UsbContainerSha256.Length,
+            "the diagnostic USB container is recorded as identity evidence");
+        TestAssert.Equal("USB-INSTANCE-SERIAL-12345", completed.Journal.DiagInstanceId,
+            "the diagnostic PnP instance is recorded in the journal");
+        TestAssert.Equal("CONTAINER-ABC", completed.Journal.DiagContainerId,
+            "the diagnostic PnP container is recorded in the journal");
+        TestAssert.Equal("qcn-restore-journal.json", Path.GetFileName(store.JournalPath),
+            "the QCN journal uses the documented restore-journal name");
+
+        var completedJournal = completed.Journal!;
+        completedJournal.State = QcnOperationStates.Prepared;
+        store.Save(completedJournal);
+        var prepared = store.GetState();
+        TestAssert.True(prepared.Status == QcnOperationStatus.Prepared,
+            "a prepared QCN journal before the write is reported separately");
+        TestAssert.False(prepared.BlocksDestructiveWrites,
+            "a prepared QCN journal does not block because no write command started");
+        completedJournal.State = QcnOperationStates.CompletedToolReported;
+        store.Save(completedJournal);
+
+        var writesBefore = CountQcnWrites(env);
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Qcn.RestoreAsync(7, file,
+                    new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback,
+                        TargetVerifier: (port, expected, _) => Task.FromResult(
+                            new QcnVerifiedTarget(port,
+                                expected with { UsbInstanceId = "USB-INSTANCE-OTHER" }))),
+                    CancellationToken.None),
+            "a changed DIAG PnP instance after the backup blocks the QCN write");
+        TestAssert.Equal(writesBefore, CountQcnWrites(env),
+            "a QCN target change performs no QCNTool write");
+
+        env.Process.FailQcnWrite = true;
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Qcn.RestoreAsync(7, file,
+                    new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback,
+                        TargetVerifier: SameQcnTarget),
+                    CancellationToken.None),
+            "a failed QCN write is reported");
+        var failed = store.GetState();
+        TestAssert.True(failed.Status == QcnOperationStatus.RecoveryRequired,
+            "a failed QCN write leaves a recovery-required journal");
+        TestAssert.True(failed.BlocksDestructiveWrites,
+            "an interrupted QCN write blocks destructive operations");
+        await TestAssert.ThrowsAsync<InvalidOperationException>(
+            () => Task.Run(() => env.Operations.EnsureNoDestructiveRecovery()),
+            "the global destructive guard sees the QCN recovery journal");
+        env.Operations.EnsureNoDestructiveRecovery(allowQcnRecovery: true);
+
+        var blockedJournal = failed.Journal!;
+        var rollbackBytes = File.ReadAllBytes(rollback);
+        File.AppendAllText(rollback, "tampered");
+        await TestAssert.ThrowsAsync<InvalidDataException>(
+            () => env.Qcn.RecoverRollbackAsync(7, blockedJournal, identity,
+                CancellationToken.None),
+            "a tampered QCN rollback is refused");
+        TestAssert.True(store.GetState().Status == QcnOperationStatus.RecoveryRequired,
+            "a tampered QCN rollback keeps the recovery journal");
+        File.WriteAllBytes(rollback, rollbackBytes);
+
+        await TestAssert.ThrowsAsync<InvalidOperationException>(
+            () => env.Qcn.RecoverRollbackAsync(7, blockedJournal,
+                new QcnDeviceIdentity("NX769J", "OTHER", "OTHER-CONTAINER",
+                    "USB-INSTANCE-OTHER"),
+                CancellationToken.None),
+            "QCN rollback is refused on a different physical phone");
+        TestAssert.True(store.GetState().Status == QcnOperationStatus.RecoveryRequired,
+            "a refused QCN rollback keeps the recovery journal");
+
+        env.Process.FailQcnWrite = false;
+        await env.Qcn.RecoverRollbackAsync(7, blockedJournal, identity, CancellationToken.None);
+        var recovered = store.GetState();
+        TestAssert.True(recovered.Status == QcnOperationStatus.CompletedToolReported,
+            "a validated QCN rollback ends at completed-tool-reported");
+        TestAssert.False(recovered.BlocksDestructiveWrites,
+            "a completed QCN rollback unblocks destructive work");
+
+        recovered.Journal!.State = QcnOperationStates.WriteStarted;
+        store.Save(recovered.Journal);
+        var restarted = store.GetState();
+        TestAssert.True(restarted.Status == QcnOperationStatus.WriteStarted,
+            "a restart with a write-started QCN journal keeps that state");
+        TestAssert.True(restarted.BlocksDestructiveWrites,
+            "a restarted write-started QCN journal blocks new destructive work");
+        await TestAssert.ThrowsAsync<InvalidOperationException>(
+            () => Task.Run(() => env.Operations.EnsureNoDestructiveRecovery()),
+            "the global guard blocks a restarted write-started QCN journal");
+
+        File.WriteAllText(store.JournalPath, "{}");
+        TestAssert.True(store.GetState().Status == QcnOperationStatus.Corrupt,
+            "a malformed QCN journal is reported as corrupt");
+        await TestAssert.ThrowsAsync<InvalidOperationException>(
+            () => Task.Run(() => env.Operations.EnsureNoDestructiveRecovery()),
+            "a corrupt QCN journal blocks destructive work");
     }
 
     private static int IndexOf(IReadOnlyList<WriteRecord> writes, string label, string fileName)
@@ -807,6 +1002,25 @@ internal static class TestAssert
         if (!EqualityComparer<T>.Default.Equals(expected, actual))
             throw new InvalidOperationException(
                 $"{what}: expected '{expected}', got '{actual}'.");
+    }
+
+    public static void Throws<T>(Action action, string what) where T : Exception
+    {
+        try
+        {
+            action();
+        }
+        catch (T)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"{what}: expected {typeof(T).Name}, got {ex.GetType().Name}.", ex);
+        }
+
+        throw new InvalidOperationException($"{what}: expected {typeof(T).Name}, no exception was thrown.");
     }
 
     public static async Task ThrowsAsync<T>(Func<Task> action, string what) where T : Exception

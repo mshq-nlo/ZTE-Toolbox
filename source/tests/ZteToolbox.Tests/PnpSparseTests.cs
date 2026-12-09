@@ -203,6 +203,38 @@ public static class PnpSparseTests
         TestAssert.Equal("COM21", reconnected.Single().Port.Name,
             "a reconnect with a new COM is resolved fresh, not from a stale mapping");
 
+        var physical = Guid.Parse("66666666-6666-6666-6666-666666666666");
+        var adbAndDiag = new[]
+        {
+            new PnpDeviceNode
+            {
+                InstanceId = @"USB\VID_18D1&PID_4EE7\SERIAL-PHYSICAL",
+                ContainerId = physical,
+                HardwareIds = @"USB\VID_18D1&PID_4EE7",
+                FriendlyName = "Android ADB Interface"
+            },
+            new PnpDeviceNode
+            {
+                InstanceId = @"USB\VID_05C6&PID_901D&MI_02\SERIAL-PHYSICAL",
+                ContainerId = physical,
+                HardwareIds = @"USB\VID_05C6&PID_901D",
+                FriendlyName = "Qualcomm HS-USB Diagnostics"
+            }
+        };
+        TestAssert.Equal(physical.ToString("D"),
+            DeviceDetector.SelectContainerForSerial(adbAndDiag, "SERIAL-PHYSICAL"),
+            "ADB and DIAG interfaces in one USB container are physically matched");
+        TestAssert.True(DeviceDetector.SelectContainerForSerial(adbAndDiag, "OTHER") is null,
+            "a serial absent from PnP has no container proof");
+        TestAssert.True(DeviceDetector.SelectContainerForSerial(
+                adbAndDiag.Append(new PnpDeviceNode
+                {
+                    InstanceId = @"USB\VID_05C6&PID_901D&MI_02\SERIAL-PHYSICAL",
+                    ContainerId = containerA,
+                    HardwareIds = @"USB\VID_05C6&PID_901D"
+                }), "SERIAL-PHYSICAL") is null,
+            "conflicting containers for one serial are rejected");
+
         return Task.CompletedTask;
     }
 
@@ -319,11 +351,74 @@ public static class PnpSparseTests
             await TestAssert.ThrowsAsync<InvalidDataException>(
                 () => Task.FromResult(SparseImage.Validate(badCrcPath)),
                 "a CRC chunk that declares blocks is rejected");
+
+            var headerChecksum = BuildSparse(4096, (Raw, 1, raw));
+            BinaryPrimitives.WriteUInt32LittleEndian(headerChecksum.AsSpan(24), Crc32(raw));
+            var headerPath = Path.Combine(root, "header-checksum.img");
+            File.WriteAllBytes(headerPath, headerChecksum);
+            var headerInfo = SparseImage.Validate(headerPath);
+            TestAssert.True(headerInfo.HeaderChecksumPresent, "the sparse header checksum is present");
+            TestAssert.True(headerInfo.HeaderChecksumVerified, "the sparse header checksum matches");
+            TestAssert.True(headerInfo.ContentVerified, "a verified header checksum proves the content");
+            TestAssert.Equal("header-checksum-verified", headerInfo.ChecksumStatus,
+                "the header checksum status is explicit");
+
+            var badHeader = (byte[])headerChecksum.Clone();
+            BinaryPrimitives.WriteUInt32LittleEndian(badHeader.AsSpan(24), Crc32(raw) ^ 0xFFFFu);
+            var badHeaderPath = Path.Combine(root, "header-checksum-bad.img");
+            File.WriteAllBytes(badHeaderPath, badHeader);
+            await TestAssert.ThrowsAsync<InvalidDataException>(
+                () => Task.FromResult(SparseImage.Validate(badHeaderPath)),
+                "a wrong sparse header checksum is rejected");
+
+            var noHeader = BuildSparse(4096, (Raw, 1, raw));
+            var noHeaderPath = Path.Combine(root, "header-checksum-absent.img");
+            File.WriteAllBytes(noHeaderPath, noHeader);
+            TestAssert.Equal("no-content-checksum", SparseImage.Validate(noHeaderPath).ChecksumStatus,
+                "an absent header checksum is not mistaken for content verification");
         }
         finally
         {
             TryDelete(root);
         }
+    }
+
+    public static Task SparseLimitsAndCancellationAsync()
+    {
+        var root = NewTempFolder();
+        try
+        {
+            var declared = BuildSparse(4096, (DontCare, 1, Array.Empty<byte>()));
+            BinaryPrimitives.WriteUInt32LittleEndian(declared.AsSpan(16), uint.MaxValue);
+            var declaredPath = Path.Combine(root, "declared-huge.img");
+            File.WriteAllBytes(declaredPath, declared);
+            TestAssert.Throws<InvalidDataException>(
+                () => SparseImage.Validate(declaredPath, default, 1024L * 1024),
+                "the declared expanded size is rejected before chunk work");
+            TestAssert.Throws<InvalidDataException>(
+                () => SparseImage.GetDeclaredExpandedSize(declaredPath),
+                "the cheap declared-size check also enforces the hard limit");
+
+            var valid = BuildSparse(4096, (Raw, 1, new byte[4096]));
+            var validPath = Path.Combine(root, "cancel.img");
+            File.WriteAllBytes(validPath, valid);
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            TestAssert.Throws<OperationCanceledException>(
+                () => SparseImage.Validate(validPath, cts.Token),
+                "sparse validation observes cancellation");
+            var destination = Path.Combine(root, "expanded.img");
+            TestAssert.Throws<OperationCanceledException>(
+                () => SparseImage.ExpandToFile(validPath, destination, cts.Token),
+                "sparse expansion observes cancellation");
+            TestAssert.False(File.Exists(destination),
+                "cancelled expansion leaves no destination file");
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+        return Task.CompletedTask;
     }
 
     private static byte[] BuildSparse(uint blockSize, params (ushort Type, uint Blocks, byte[] Data)[] chunks)

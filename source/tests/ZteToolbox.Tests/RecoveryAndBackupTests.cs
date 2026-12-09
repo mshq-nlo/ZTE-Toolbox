@@ -400,6 +400,276 @@ internal static class RecoveryAndBackupTests
             "recovery clears the marker after the verified readback");
     }
 
+    public static async Task FullFlashRejectsDifferentDeviceIdentityAsync()
+    {
+        using var env = new TestEnvironment();
+        var (model, session, manifest) = await CreateBackupAsync(env);
+        var tables = await env.Operations.ReadPartitionMapAsync(session, None);
+        env.Process.Writes.Clear();
+
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Operations.ValidateFullBackupForFlashAsync(manifest, model.Product,
+                    session.Memory, tables, None, TestEnvironment.Identity(tag: "B")),
+            "the same product/memory/GPT with a different device token is rejected");
+        TestAssert.Equal(0, env.Process.Writes.Count,
+            "a cross-device backup is rejected before any EDL write");
+    }
+
+    public static async Task FullFlashRejectsOldBackupFormatAsync()
+    {
+        using var env = new TestEnvironment();
+        var (model, session, manifest) = await CreateBackupAsync(env);
+        manifest.FormatVersion = FullBackupManifest.CurrentFormatVersion - 1;
+        SaveManifest(manifest);
+        var tables = await env.Operations.ReadPartitionMapAsync(session, None);
+        env.Process.Writes.Clear();
+
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Operations.ValidateFullBackupForFlashAsync(manifest, model.Product,
+                    session.Memory, tables, None, TestEnvironment.Identity()),
+            "an old backup format without the current identity fields is rejected");
+        TestAssert.Equal(0, env.Process.Writes.Count,
+            "an old backup format is rejected before any EDL write");
+    }
+
+    public static async Task FullRestoreJournalResumesAsync()
+    {
+        using var env = new TestEnvironment();
+        var (model, session, manifest) = await CreateBackupAsync(env);
+        var target = manifest.Partitions
+            .Where(p => !p.Name.Contains("GPT", StringComparison.OrdinalIgnoreCase))
+            .Select(p => p.Name)
+            .Skip(1)
+            .FirstOrDefault()
+            ?? manifest.Partitions[0].Name;
+        env.Process.FailWriteLabelOnce = target;
+
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true,
+                    null, None, TestEnvironment.Identity()),
+            "a restore failure after writing started is reported");
+
+        var store = new DestructiveOperationJournalStore(env.Paths.BackupRoot);
+        var failed = store.GetState();
+        TestAssert.True(failed.Status == DestructiveOperationStatus.RecoveryRequired,
+            "the global restore journal requires recovery");
+        TestAssert.True(failed.Journal!.CurrentStepIndex > 0,
+            "the journal records that a step was in progress");
+        TestAssert.True(failed.BlocksDestructiveWrites,
+            "the failed restore blocks new destructive work");
+
+        await env.Operations.ResumeFullRestoreAsync(session, model, true, null, None,
+            TestEnvironment.Identity());
+        var resumed = store.GetState();
+        TestAssert.True(resumed.Status == DestructiveOperationStatus.CompletedToolReported,
+            "the resume reaches a terminal state without claiming the unread boot setting was verified");
+        TestAssert.Equal(resumed.Journal!.Steps.Count, resumed.Journal.CurrentStepIndex,
+            "the resumed restore confirms every journal step");
+        TestAssert.True(resumed.Journal.Steps.Single(s => s.Kind == "bootable-drive")
+                .Verification == "tool-reported",
+            "the bootable-drive step is recorded as tool-reported, not SHA-verified");
+        TestAssert.False(resumed.BlocksDestructiveWrites,
+            "a completed restore no longer blocks destructive work");
+    }
+
+    public static async Task FullRestoreRecoversTornGptAsync()
+    {
+        using var env = new TestEnvironment();
+        var (model, session, manifest) = await CreateBackupAsync(env);
+        env.Process.FailWriteLabelOnce = "BackupGPT";
+
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true,
+                    null, None, TestEnvironment.Identity()),
+            "a failure after PrimaryGPT but before BackupGPT requires recovery");
+
+        var store = new DestructiveOperationJournalStore(env.Paths.BackupRoot);
+        var failed = store.GetState();
+        TestAssert.True(failed.Status == DestructiveOperationStatus.RecoveryRequired,
+            "a torn GPT transaction leaves recovery-required");
+        var gptIndex = failed.Journal!.Steps.FindIndex(step => step.Kind == "gpt");
+        TestAssert.True(gptIndex >= 0 && failed.Journal.CurrentStepIndex == gptIndex,
+            "the journal points at the interrupted GPT step");
+
+        // Simulate the exact torn state: the primary was written, but the backup
+        // region is still the old/corrupt data and cannot be parsed as a GPT.
+        var backupStart = checked((int)GptSynthetic.BackupEntriesLba * GptSynthetic.SectorSize);
+        var backupBytes = 5 * GptSynthetic.SectorSize;
+        Array.Clear(env.Process.GptBytes, backupStart, backupBytes);
+
+        await env.Operations.ResumeFullRestoreAsync(session, model, true, null, None,
+            TestEnvironment.Identity());
+
+        var resumed = store.GetState();
+        TestAssert.True(resumed.Status == DestructiveOperationStatus.CompletedToolReported,
+            "GPT recovery resumes the restore to a terminal state");
+        TestAssert.Equal(resumed.Journal!.Steps.Count, resumed.Journal.CurrentStepIndex,
+            "all restore steps are confirmed after GPT recovery");
+        TestAssert.False(resumed.BlocksDestructiveWrites,
+            "successful GPT recovery unblocks ordinary destructive work");
+
+        var step = resumed.Journal.Steps[gptIndex];
+        var primary = env.Process.ReadVirtual(step.Lun, 0, step.SectorCount, step.SectorSize);
+        var backup = env.Process.ReadVirtual(step.Lun, step.SecondaryStartSector,
+            step.SecondarySectorCount, step.SectorSize);
+        TestAssert.Equal(step.SourceSha256,
+            Convert.ToHexString(SHA256.HashData(primary)),
+            "PrimaryGPT is restored and read back");
+        TestAssert.Equal(step.SecondarySha256,
+            Convert.ToHexString(SHA256.HashData(backup)),
+            "BackupGPT is restored and read back");
+    }
+
+    public static async Task FullFlashRollbackRestoresVerifiedBackupAsync()
+    {
+        using var env = new TestEnvironment();
+        var (model, session, manifest) = await CreateBackupAsync(env);
+        var first = manifest.Partitions[0];
+        var source = Path.Combine(manifest.BackupFolder, first.File);
+        var original = new DestructiveOperationJournal
+        {
+            OperationType = DestructiveOperationTypes.FullFlash,
+            Product = manifest.Product,
+            Model = model.Name,
+            Memory = EdlStorage.Normalize(session.Memory),
+            SectorSize = EdlStorage.SectorSize(session.Memory),
+            DeviceIdentity = TestEnvironment.Identity(),
+            SourceFolder = Path.Combine(env.Root, "firmware"),
+            RollbackBackupFolder = manifest.BackupFolder,
+            State = DestructiveOperationStates.RecoveryRequired,
+            Steps =
+            [
+                new DestructiveOperationStep
+                {
+                    Id = $"partition|{first.Lun}|{first.Name}",
+                    Kind = "partition",
+                    Name = first.Name,
+                    Lun = first.Lun,
+                    StartSector = first.StartSector,
+                    SectorCount = first.SectorCount,
+                    SectorSize = first.SectorSize,
+                    SourceFile = source,
+                    SourceSizeBytes = new FileInfo(source).Length,
+                    SourceSha256 = first.Sha256 ?? "",
+                    Sensitive = PartitionSafetyPolicy.IsSensitive(first.Name)
+                }
+            ]
+        };
+        var store = new DestructiveOperationJournalStore(env.Paths.BackupRoot);
+        store.Save(original);
+
+        // Simulate a flash that destroyed both live GPT copies. The rollback must
+        // not depend on the live GPT; it rebuilds the plan from the backup only.
+        Array.Clear(env.Process.GptBytes, 0, 4096);
+
+        var before = env.Process.Writes.Count;
+        await env.Operations.RollbackInterruptedFlashAsync(session, model, true, null, None,
+            TestEnvironment.Identity());
+
+        var rolledBack = store.GetState();
+        TestAssert.True(rolledBack.Status == DestructiveOperationStatus.RolledBack,
+            "the interrupted full flash is marked rolled back only after verification");
+        TestAssert.False(rolledBack.BlocksDestructiveWrites,
+            "a verified rollback unblocks ordinary destructive work");
+        TestAssert.True(env.Process.Writes.Count > before,
+            "the rollback writes the backup data");
+
+        var childStore = new DestructiveOperationJournalStore(env.Paths.BackupRoot,
+            ToolboxOperations.FullFlashRollbackJournalFileName);
+        var child = childStore.GetState();
+        TestAssert.True(child.Status == DestructiveOperationStatus.CompletedToolReported,
+            "the child rollback journal reaches a terminal state");
+        TestAssert.Equal(child.Journal!.Steps.Count, child.Journal.CurrentStepIndex,
+            "the rollback confirms every journal step");
+        foreach (var step in child.Journal.Steps.Where(s => s.Kind == "partition"))
+        {
+            var actual = env.Process.ReadVirtual(step.Lun, step.StartSector,
+                step.SectorCount, step.SectorSize);
+            TestAssert.Equal(step.SourceSha256, Convert.ToHexString(SHA256.HashData(actual)),
+                $"rollback restored {step.Name}");
+        }
+        foreach (var step in child.Journal.Steps.Where(s => s.Kind == "gpt"))
+        {
+            var primary = env.Process.ReadVirtual(step.Lun, 0, step.SectorCount, step.SectorSize);
+            var backup = env.Process.ReadVirtual(step.Lun, step.SecondaryStartSector,
+                step.SecondarySectorCount, step.SectorSize);
+            TestAssert.Equal(step.SourceSha256, Convert.ToHexString(SHA256.HashData(primary)),
+                $"rollback restored primary GPT LUN {step.Lun}");
+            TestAssert.Equal(step.SecondarySha256, Convert.ToHexString(SHA256.HashData(backup)),
+                $"rollback restored backup GPT LUN {step.Lun}");
+        }
+    }
+
+    public static async Task FullRestoreCancellationLeavesRecoveryAsync()
+    {
+        using var env = new TestEnvironment();
+        var (model, session, manifest) = await CreateBackupAsync(env);
+        var first = manifest.Partitions.First(p =>
+            !p.Name.Contains("GPT", StringComparison.OrdinalIgnoreCase));
+        env.Process.CancelAfterWriteFileName = Path.GetFileName(first.File);
+
+        await TestAssert.ThrowsAsync<OperationCanceledException>(() =>
+                env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true,
+                    null, None, TestEnvironment.Identity()),
+            "a restore cancelled after the first write is reported as cancellation");
+
+        var store = new DestructiveOperationJournalStore(env.Paths.BackupRoot);
+        var cancelled = store.GetState();
+        TestAssert.True(cancelled.Status == DestructiveOperationStatus.RecoveryRequired,
+            "a cancelled restore requires recovery");
+        TestAssert.True(cancelled.BlocksDestructiveWrites,
+            "a cancelled restore blocks new destructive work");
+        TestAssert.True(cancelled.Journal!.Error?.Contains("cancelled",
+                StringComparison.OrdinalIgnoreCase) == true,
+            "the journal records the cancellation");
+
+        await env.Operations.ResumeFullRestoreAsync(session, model, true, null, None,
+            TestEnvironment.Identity());
+        TestAssert.False(store.GetState().BlocksDestructiveWrites,
+            "the cancelled restore can be resumed to a terminal state");
+    }
+
+    public static async Task FullRestoreResumeRejectsDifferentIdentityAsync()
+    {
+        using var env = new TestEnvironment();
+        var (model, session, manifest) = await CreateBackupAsync(env);
+        await env.Operations.RestoreAllAsync(session, manifest.BackupFolder, model, true, null,
+            None, TestEnvironment.Identity());
+
+        var journal = new DestructiveOperationJournal
+        {
+            OperationType = DestructiveOperationTypes.FullRestore,
+            Product = manifest.Product,
+            Memory = EdlStorage.Normalize(session.Memory),
+            SectorSize = EdlStorage.SectorSize(session.Memory),
+            DeviceIdentity = TestEnvironment.Identity(tag: "A"),
+            SourceFolder = manifest.BackupFolder,
+            State = DestructiveOperationStates.RecoveryRequired,
+            Steps =
+            [
+                new DestructiveOperationStep
+                {
+                    Id = "partition|0|boot_b",
+                    Kind = "partition",
+                    Name = "boot_b",
+                    Lun = 0,
+                    StartSector = 1,
+                    SectorCount = 1,
+                    SectorSize = EdlStorage.SectorSize(session.Memory),
+                    SourceFile = Path.Combine(manifest.BackupFolder, "images", "boot_b.img"),
+                    SourceSizeBytes = 4096,
+                    SourceSha256 = new string('A', 64)
+                }
+            ]
+        };
+        new DestructiveOperationJournalStore(env.Paths.BackupRoot).Save(journal);
+
+        await TestAssert.ThrowsAsync<InvalidOperationException>(() =>
+                env.Operations.ResumeFullRestoreAsync(session, model, true, null, None,
+                    TestEnvironment.Identity(tag: "B")),
+            "a resume on a different physical device is refused");
+    }
+
     private static async Task<(ToolboxModel Model, EdlSession Session, FullBackupManifest Manifest)>
         CreateBackupAsync(TestEnvironment env)
     {
@@ -407,7 +677,7 @@ internal static class RecoveryAndBackupTests
         var session = env.NewSession();
         env.Process.GptLun = 0;
         var manifest = await env.Operations.BackupAllAsync(
-            session, model, "b", includeUserData: false, null, None);
+            session, model, "b", includeUserData: false, null, None, TestEnvironment.Identity());
         TestAssert.True(manifest.IsComplete, "the test full backup is complete");
         TestAssert.Equal(manifest.Partitions.Count, manifest.ExpectedPartitions,
             "the test full backup covers every recorded partition");
@@ -419,7 +689,7 @@ internal static class RecoveryAndBackupTests
     {
         var tables = await env.Operations.ReadPartitionMapAsync(session, None);
         await env.Operations.ValidateFullBackupForFlashAsync(
-            manifest, model.Product, session.Memory, tables, None);
+            manifest, model.Product, session.Memory, tables, None, TestEnvironment.Identity());
     }
 
     private static void AssertNoWriteHappened(TestEnvironment env, string what)

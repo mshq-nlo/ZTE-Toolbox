@@ -37,6 +37,7 @@ public sealed class PartitionWriteJournal
     public string BackupSha256 { get; set; } = "";
     public string ImageFile { get; set; } = "";
     public long ImageSizeBytes { get; set; }
+    public ulong ImageSectorCount { get; set; }
     public string ImageSha256 { get; set; } = "";
     public string State { get; set; } = PartitionWriteJournalStates.Prepared;
     public string Created { get; set; } = DateTimeOffset.Now.ToString("O");

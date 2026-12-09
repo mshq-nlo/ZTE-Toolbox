@@ -4,10 +4,15 @@ using System.Text.Json;
 
 namespace ZteToolbox.Services;
 
-public sealed record QcnDeviceIdentity(string Product, string Serial);
+public sealed record QcnDeviceIdentity(string Product, string Serial, string UsbContainer = "", string UsbInstanceId = "");
+
+public sealed record QcnVerifiedTarget(int DiagPort, QcnDeviceIdentity Identity);
+
+public delegate Task<QcnVerifiedTarget> QcnTargetVerifier(int requestedDiagPort,
+    QcnDeviceIdentity expected, CancellationToken ct);
 
 public sealed record QcnRestoreOptions(QcnDeviceIdentity? Identity, bool AllowUnverifiedImport,
-    string? RollbackFile);
+    string? RollbackFile, QcnTargetVerifier? TargetVerifier = null);
 
 public sealed record QcnRestoreResult(bool FileHashVerified, bool IdentityVerified,
     bool ContentVerified);
@@ -116,18 +121,121 @@ public sealed class QcnService
                 "This QCN file is not proven to come from the connected phone. " +
                 "Use a backup created from this exact device, or explicitly allow an unverified import.");
 
+        var current = options.Identity;
+        if (current is null || string.IsNullOrWhiteSpace(current.Serial))
+            throw new InvalidOperationException(
+                "A current physical-device identity (ADB serial) is required before writing QCN data. " +
+                "Reconnect in Android with USB debugging enabled so the diagnostic port can be tied " +
+                "to the same phone; refusing to guess.");
+        var targetVerifier = options.TargetVerifier;
+        if (targetVerifier is null)
+            throw new InvalidOperationException(
+                "A live ADB/DIAG target verifier is required before writing QCN data. " +
+                "The port and physical-device mapping must be rechecked immediately before the write.");
+
+        var journalStore = new QcnOperationJournalStore(_paths.BackupRoot);
+        var prior = journalStore.GetState();
+        if (prior.BlocksDestructiveWrites)
+            throw new InvalidOperationException(
+                "An unfinished QCN write requires recovery. Restore the pre-restore QCN backup " +
+                "and verify the modem, then remove " + journalStore.JournalPath +
+                " before any new write. " + prior.Error);
+
+        var rollbackFile = options.RollbackFile ?? "";
+        if (string.IsNullOrWhiteSpace(rollbackFile) || !File.Exists(rollbackFile))
+            throw new InvalidOperationException(
+                "A pre-restore QCN backup from this exact phone is required before writing QCN data. " +
+                "The rollback file is missing or was not created.");
+        var rollbackInfo = new FileInfo(rollbackFile);
+        if (rollbackInfo.Length == 0)
+            throw new InvalidDataException("The pre-restore QCN backup is empty. Refusing to write.");
+        var rollbackHash = await ComputeSha256Async(rollbackFile, ct);
+        var rollbackMetadata = await ReadMetadataAsync(rollbackFile, ct);
+        if (rollbackMetadata.Hash is null
+            || !rollbackHash.Equals(rollbackMetadata.Hash, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                "The pre-restore QCN backup has no verified SHA-256 sidecar/manifest. " +
+                "Refusing to write QCN data without a verifiable rollback point.");
+        if (rollbackMetadata.Manifest is not { FormatVersion: >= 2, IdentityAvailable: true } rollbackManifest
+            || !rollbackManifest.Product.Equals(current.Product, StringComparison.OrdinalIgnoreCase)
+            || !rollbackManifest.SerialHash.Equals(HashToken(current.Serial.Trim()),
+                StringComparison.OrdinalIgnoreCase)
+            || rollbackManifest.SizeBytes != rollbackInfo.Length)
+            throw new InvalidOperationException(
+                "The pre-restore QCN backup is not bound to this exact physical phone. " +
+                "Refusing to write QCN data with an unproven rollback point.");
+        var rollbackSize = rollbackInfo.Length;
+
+        var verified = await VerifyTargetAsync(targetVerifier, diagPort, current, ct);
+        diagPort = verified.DiagPort;
+        current = verified.Identity;
+        var identity = DeviceIdentityService.FromSerial(current.Product, current.Serial,
+            current.UsbContainer, "qcn-adb-diag");
+
+        var journal = new QcnOperationJournal
+        {
+            OperationId = Guid.NewGuid().ToString("N"),
+            CreatedUtc = DateTimeOffset.UtcNow.ToString("O"),
+            State = QcnOperationStates.Prepared,
+            Product = current.Product,
+            InputFile = Path.GetFullPath(inputFile),
+            InputSizeBytes = new FileInfo(inputFile).Length,
+            InputSha256 = fileHash,
+            RollbackFile = string.IsNullOrWhiteSpace(rollbackFile) ? "" : Path.GetFullPath(rollbackFile),
+            RollbackSizeBytes = rollbackSize,
+            RollbackSha256 = rollbackHash,
+            FileHashVerified = metadata.Hash is not null,
+            IdentityVerified = identityVerified,
+            AllowUnverifiedImport = options.AllowUnverifiedImport,
+            DiagPort = diagPort.ToString(),
+            DiagInstanceId = current.UsbInstanceId,
+            DiagContainerId = current.UsbContainer,
+            Identity = identity
+        };
+
+        journalStore.Save(journal);
+
         if (!identityVerified)
             _log.Warn("qcn", "Restoring an unverified QCN import. Only the file hash was checked, " +
-                             "not the device identity.");
+                             "not the backup device identity.");
 
-        _log.Info("qcn", $"Writing QCN to COM{diagPort}...");
-        var result = await _process.RunAsync(_paths.Tool("QCNTool.exe"),
-            ["-w", "-p", diagPort.ToString(), "-f", inputFile],
-            Path.GetDirectoryName(inputFile), "qcn", TimeSpan.FromMinutes(30), ct);
-        var marker = result.Combined.Contains("Writing Data File to phone... OK",
-            StringComparison.OrdinalIgnoreCase);
-        if (!result.Success || !marker)
-            throw new InvalidOperationException("QCN write failed.\n" + result.Combined);
+        var live = await VerifyTargetAsync(targetVerifier, diagPort, current, ct);
+        diagPort = live.DiagPort;
+        journal.DiagPort = diagPort.ToString();
+        journal.DiagInstanceId = live.Identity.UsbInstanceId;
+        journal.DiagContainerId = live.Identity.UsbContainer;
+        journal.Identity = DeviceIdentityService.FromSerial(live.Identity.Product,
+            live.Identity.Serial, live.Identity.UsbContainer, "qcn-adb-diag");
+
+        try
+        {
+            journal.State = QcnOperationStates.WriteStarted;
+            journal.Error = "";
+            journalStore.Save(journal);
+            _log.Info("qcn", $"Writing QCN to COM{diagPort} (journal {journalStore.JournalPath})...");
+
+            var result = await _process.RunAsync(_paths.Tool("QCNTool.exe"),
+                ["-w", "-p", diagPort.ToString(), "-f", inputFile],
+                Path.GetDirectoryName(inputFile), "qcn", TimeSpan.FromMinutes(30), ct);
+            var marker = result.Combined.Contains("Writing Data File to phone... OK",
+                StringComparison.OrdinalIgnoreCase);
+            if (!result.Success || !marker)
+                throw new InvalidOperationException("QCN write failed.\n" + result.Combined);
+
+            journal.State = QcnOperationStates.CompletedToolReported;
+            journal.Error = "";
+            journalStore.Save(journal);
+        }
+        catch (OperationCanceledException ex)
+        {
+            MarkRecoveryRequired(journalStore, journal, "The QCN write was cancelled: " + ex.Message);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            MarkRecoveryRequired(journalStore, journal, ex.Message);
+            throw;
+        }
 
         var restoreManifest = new
         {
@@ -150,6 +258,45 @@ public sealed class QcnService
 
         _log.Success("qcn", "QCN restore finished (tool marker/exit code only; NV content was not read back).");
         return new QcnRestoreResult(metadata.Hash is not null, identityVerified, false);
+    }
+
+    private static async Task<QcnVerifiedTarget> VerifyTargetAsync(QcnTargetVerifier verifier,
+        int requestedPort, QcnDeviceIdentity expected, CancellationToken ct)
+    {
+        var verified = await verifier(requestedPort, expected, ct);
+        if (verified is null || verified.DiagPort <= 0)
+            throw new InvalidOperationException(
+                "The live ADB/DIAG target verifier returned an invalid diagnostic port. " +
+                "The QCN write is blocked.");
+        var live = verified.Identity;
+        if (live is null
+            || !live.Product.Equals(expected.Product, StringComparison.OrdinalIgnoreCase)
+            || !live.Serial.Equals(expected.Serial, StringComparison.OrdinalIgnoreCase)
+            || !live.UsbContainer.Equals(expected.UsbContainer, StringComparison.OrdinalIgnoreCase)
+            || !live.UsbInstanceId.Equals(expected.UsbInstanceId, StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(live.Product)
+            || string.IsNullOrWhiteSpace(live.Serial)
+            || string.IsNullOrWhiteSpace(live.UsbContainer)
+            || string.IsNullOrWhiteSpace(live.UsbInstanceId))
+            throw new InvalidOperationException(
+                "The ADB serial, product, DIAG PnP instance or USB container changed after the " +
+                "pre-restore backup. The QCN write is blocked.");
+        return verified;
+    }
+
+    private void MarkRecoveryRequired(QcnOperationJournalStore store,
+        QcnOperationJournal journal, string error)
+    {
+        journal.State = QcnOperationStates.RecoveryRequired;
+        journal.Error = error.Length > 2000 ? error[..2000] : error;
+        try
+        {
+            store.Save(journal);
+        }
+        catch (Exception saveError)
+        {
+            _log.Error("qcn", "Could not persist the QCN recovery journal: " + saveError);
+        }
     }
 
     private static async Task<QcnMetadata> ReadMetadataAsync(string inputFile, CancellationToken ct)
@@ -190,6 +337,99 @@ public sealed class QcnService
             hash = manifest.Sha256;
         }
         return new QcnMetadata(hash, manifest);
+    }
+
+    /// <summary>
+    /// Writes the pre-restore QCN backup recorded in a blocked QCN journal. The
+    /// rollback file, its hash and its physical-device binding are revalidated
+    /// before QCNTool is allowed to write. QCNTool still provides no NV readback,
+    /// so a successful rollback is only "tool reported", never "verified".
+    /// </summary>
+    public async Task RecoverRollbackAsync(int diagPort, QcnOperationJournal journal,
+        QcnDeviceIdentity current, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(journal);
+        ArgumentNullException.ThrowIfNull(current);
+        if (diagPort <= 0) throw new ArgumentOutOfRangeException(nameof(diagPort));
+        if (journal.FormatVersion != 1)
+            throw new InvalidDataException(
+                $"Unsupported QCN journal format {journal.FormatVersion}. Recovery is blocked.");
+        if (string.IsNullOrWhiteSpace(current.Serial))
+            throw new InvalidOperationException(
+                "A current ADB serial is required before the recorded QCN rollback can be restored.");
+        var currentIdentity = DeviceIdentityService.FromSerial(current.Product, current.Serial,
+            current.UsbContainer, "qcn-rollback-adb-diag");
+        if (!string.Equals(journal.DiagInstanceId, current.UsbInstanceId,
+                StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(journal.DiagContainerId, current.UsbContainer,
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "The diagnostic PnP instance/container no longer matches the QCN journal. " +
+                "QCN rollback is blocked until the same DIAG port is restored.");
+        if (!DeviceIdentityService.IsSameVerifiedDevice(journal.Identity, currentIdentity))
+            throw new InvalidOperationException(
+                "The connected physical phone does not match the QCN journal identity. " +
+                "QCN rollback is blocked on this device.");
+
+        var store = new QcnOperationJournalStore(_paths.BackupRoot);
+        var live = store.GetState();
+        if (live.Status is not (QcnOperationStatus.WriteStarted
+                or QcnOperationStatus.RecoveryRequired)
+            || live.Journal is null
+            || !live.Journal.OperationId.Equals(journal.OperationId, StringComparison.Ordinal)
+            || !string.Equals(live.Journal.RollbackFile, journal.RollbackFile,
+                StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(live.Journal.RollbackSha256, journal.RollbackSha256,
+                StringComparison.OrdinalIgnoreCase)
+            || live.Journal.RollbackSizeBytes != journal.RollbackSizeBytes
+            || !string.Equals(live.Journal.DiagInstanceId, journal.DiagInstanceId,
+                StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(live.Journal.DiagContainerId, journal.DiagContainerId,
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "The QCN recovery journal changed or is no longer blocked. Reload the state before recovery.");
+        if (string.IsNullOrWhiteSpace(journal.RollbackFile) || !File.Exists(journal.RollbackFile))
+            throw new FileNotFoundException(
+                "The pre-restore QCN rollback file recorded by the journal is missing. " +
+                "Keep the journal and restore the file manually.", journal.RollbackFile);
+        var rollbackInfo = new FileInfo(journal.RollbackFile);
+        if (rollbackInfo.Length <= 0 || rollbackInfo.Length != journal.RollbackSizeBytes)
+            throw new InvalidDataException(
+                "The pre-restore QCN rollback file size does not match the journal. Recovery is blocked.");
+        var rollbackHash = await ComputeSha256Async(journal.RollbackFile, ct);
+        if (!rollbackHash.Equals(journal.RollbackSha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                "The pre-restore QCN rollback SHA-256 does not match the journal. Recovery is blocked.");
+        var rollbackMetadata = await ReadMetadataAsync(journal.RollbackFile, ct);
+        if (rollbackMetadata.Hash is null
+            || !rollbackHash.Equals(rollbackMetadata.Hash, StringComparison.OrdinalIgnoreCase)
+            || rollbackMetadata.Manifest is not { FormatVersion: >= 2, IdentityAvailable: true } manifest
+            || !manifest.File.Equals(Path.GetFileName(journal.RollbackFile),
+                StringComparison.OrdinalIgnoreCase)
+            || !manifest.Product.Equals(current.Product, StringComparison.OrdinalIgnoreCase)
+            || !manifest.SerialHash.Equals(HashToken(current.Serial.Trim()),
+                StringComparison.OrdinalIgnoreCase)
+            || manifest.SizeBytes != rollbackInfo.Length)
+            throw new InvalidOperationException(
+                "The pre-restore QCN rollback is not bound to this exact physical phone. " +
+                "Automatic rollback is blocked.");
+
+        _log.Warn("qcn", $"Restoring the recorded pre-restore QCN rollback on COM{diagPort} " +
+                          $"(journal {store.JournalPath}).");
+        var result = await _process.RunAsync(_paths.Tool("QCNTool.exe"),
+            ["-w", "-p", diagPort.ToString(), "-f", journal.RollbackFile],
+            Path.GetDirectoryName(journal.RollbackFile)!, "qcn", TimeSpan.FromMinutes(30), ct);
+        var marker = result.Combined.Contains("Writing Data File to phone... OK",
+            StringComparison.OrdinalIgnoreCase);
+        if (!result.Success || !marker)
+            throw new InvalidOperationException(
+                "QCN rollback failed; the journal remains recovery-required.\n" + result.Combined);
+
+        journal.State = QcnOperationStates.CompletedToolReported;
+        journal.Error = "Pre-restore QCN rollback was reported successful by QCNTool; " +
+                        "NV content was not read back.";
+        store.Save(journal);
+        _log.Success("qcn", "Pre-restore QCN rollback reported complete. NV content was not read back.");
     }
 
     private static string HashToken(string value) =>

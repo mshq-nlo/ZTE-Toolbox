@@ -60,6 +60,8 @@ public sealed class PortInfo
     public string Name { get; init; } = "";
     public string Description { get; init; } = "";
     public string InstanceId { get; init; } = "";
+    public string ContainerId { get; init; } = "";
+    public string MappingSource { get; init; } = "";
     public bool IsQualcomm { get; init; }
     public bool IsEdl { get; init; }
     public bool IsDiag { get; init; }

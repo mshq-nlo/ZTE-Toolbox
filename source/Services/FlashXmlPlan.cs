@@ -9,7 +9,9 @@ namespace ZteToolbox.Services;
 
 public sealed record FlashXmlFile(string Path, int Index, bool IsPatch);
 
-public sealed record FlashImageHash(int Lun, string Label, string FileName, long Length, string Sha256);
+public sealed record FlashImageHash(int Lun, string Label, string FileName, long Length,
+    string Sha256, ulong StartSector, ulong SectorCount, int SectorSize, bool Sparse,
+    bool SymbolicStart);
 
 public sealed record FlashFileHash(string RelativePath, long Length, string Sha256);
 
@@ -58,7 +60,8 @@ public sealed class FlashXmlPlan
         }
     }
 
-    public async Task<IReadOnlyList<FlashImageHash>> ComputeImageHashesAsync(CancellationToken ct)
+    public async Task<IReadOnlyList<FlashImageHash>> ComputeImageHashesAsync(
+        CancellationToken ct, IReadOnlyList<PartitionTable>? tables = null)
     {
         var hashes = new List<FlashImageHash>();
         foreach (var program in EnumeratePrograms())
@@ -66,7 +69,22 @@ public sealed class FlashXmlPlan
             var full = ResolveImagePath(program.File, program.Name);
             var sha = await HashAsync(full, ct);
             var info = new FileInfo(full);
-            hashes.Add(new FlashImageHash(program.File.Index, program.Label, program.Name, info.Length, sha));
+            var start = program.Start;
+            if (program.SymbolicStart && tables is not null)
+            {
+                var table = tables.FirstOrDefault(t => t.Lun == program.File.Index)
+                            ?? throw new InvalidOperationException(
+                                $"{Path.GetFileName(program.File.Path)}: {program.Label} uses a " +
+                                $"symbolic start_sector, but LUN {program.File.Index} has no live GPT.");
+                if (program.Count != table.BackupGptSectors)
+                    throw new InvalidOperationException(
+                        $"{Path.GetFileName(program.File.Path)}: {program.Label} covers " +
+                        $"{program.Count} sectors, but the live backup GPT has {table.BackupGptSectors}.");
+                start = table.BackupGptStart;
+            }
+            hashes.Add(new FlashImageHash(program.File.Index, program.Label, program.Name,
+                info.Length, sha, start, program.Count, program.SectorSize,
+                EdlService.IsSparse(full), program.SymbolicStart));
         }
         return hashes;
     }

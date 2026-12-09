@@ -19,6 +19,7 @@ public sealed class AppServices
     public QcnService Qcn { get; private set; } = null!;
     public ScrcpyService Scrcpy { get; private set; } = null!;
     public VariantFlagService VariantFlags { get; private set; } = null!;
+    public PartitionImageAnalyzer ImageAnalyzer { get; private set; } = null!;
     public ToolboxOperations Operations { get; private set; } = null!;
 
     public void Initialize()
@@ -40,6 +41,7 @@ public sealed class AppServices
         Qcn = new QcnService(Process, Paths, Log);
         Scrcpy = new ScrcpyService(Paths, Log);
         VariantFlags = new VariantFlagService(Paths, Log);
+        ImageAnalyzer = new PartitionImageAnalyzer(Process, Paths);
         Operations = new ToolboxOperations(Paths, Log, Adb, Fastboot, Edl, Gpt, Magisk, Process);
         Theme.Initialize();
         Log.Info("app", "ZTE Toolbox Native started.");

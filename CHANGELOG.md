@@ -5,6 +5,50 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [2.0.3] — 2026-12-09
+
+Safety and recovery release. The payload content is unchanged; the application version is 2.0.3.
+
+### Added
+
+- **Full operation journals:** a separate atomic `destructive-operation-journal.json` tracks `FullFlash` and `FullRestore` from `prepared` through `write-started`, `recovery-required`, `completed-tool-reported` and `verified`. Full flash never claims `verified` from a tool exit code alone.
+- **Full-restore resume:** resume revalidates the same physical device, model, input SHA-256 values, live GPT and geometry, then rewrites only steps whose live readback does not already equal the target SHA-256. Primary and backup GPT are one journaled transaction with readback of both copies.
+- **QCN restore journal:** `qcn-restore-journal.json` is saved as `prepared` before QCNTool starts and `write-started` immediately before the process, and becomes `recovery-required` on error or cancellation. A corrupt or unfinished journal blocks new destructive operations. On startup, recovery revalidates the same physical phone, DIAG mapping, rollback path and rollback SHA-256 before offering to write the pre-restore QCN backup; QCNTool success is reported as tool-reported, never readback-verified.
+- **Physical backup identity:** full backup manifest format 4 records a hashed, versioned physical-device fingerprint, its source and confidence. Old manifests without identity fail closed, and `FindLatestCompleteBackup` accepts only a complete backup from the same physical phone.
+- **Device-specific backup policy:** NV/calibration/identity partitions are excluded when the device identity is unverified, recorded separately when included, and the backup completion dialog lists excluded userdata, device-specific and other policy partitions plus the exact completeness scope.
+- **Manual write risk policy:** live GPT labels are classified as normal, boot chain, device-specific or GPT metadata. Sensitive writes require a typed exact label; device-specific writes also require matching identity; GPT targets remain blocked in the manual flow.
+- **Image analysis:** a bounded analyzer recognizes Android boot, vendor_boot, AVB vbmeta, sparse, ext4, F2FS, EROFS, super and package formats; ranks live GPT candidates with reasons and confidence; handles explicit and ambiguous slots; caches by path, length, timestamp and header hash; and limits `magiskboot` to boot-like images with an 8-12 second timeout and temp-directory cleanup.
+- **Analysis UI:** the **Flash any partition** page shows the detected kind, original/expanded size, sparse structural/header/CRC status, up to five candidates with LUN, size, confidence and localized reasons, and warnings. Selecting a candidate only fills the partition name; nothing is written automatically.
+- **Separate manual-flash page:** "Flash any partition" is now its own sidebar section instead of a card inside Partitions. It includes a picker fed by the live GPT, the image analyzer and the full pre-write confirmation flow.
+- **Full-flash rollback:** a full flash left in `recovery-required` now has a separately confirmed rollback from its exact pre-flash backup, with a child journal, same-device revalidation, input rehashing, GPT/partition readback and a terminal `rolled-back` state for the original operation.
+- **GPT split recovery:** a full restore interrupted between the PrimaryGPT and BackupGPT writes can resume from trusted journal geometry and source files without requiring a consistent live GPT.
+
+### Fixed
+
+- **Full Restore GPT transaction (P0-1):** recovery after a disconnect between the two GPT writes uses the journal-recorded LUN/start/count and verified backup files, checks device identity and capacity first, rewrites both copies in order, reads both back, and only then continues the remaining restore.
+- **Full Flash rollback (P0-2):** rollback is allowed only for a `FullFlash` journal in `recovery-required`, only from its recorded backup folder, only on the same verified physical device, and only after the manifest, every image, both GPT files and LUN geometry are rehashed. Failure or cancellation keeps rollback recovery required and blocks other destructive operations.
+- **Bounded sparse validation (P1-1):** `Validate` accepts a cancellation token and an expanded-size limit, checks the target partition before any CRC pass or temporary file, and the UI runs the full validation off the UI thread. Oversized or cancelled expansions leave no temporary image.
+- **A/B image confidence (P1-2):** a boot-like image without an explicit slot suffix can never receive High confidence when the live GPT has `_a`/`_b` candidates. Both candidates remain visible with `slot-ambiguous`.
+- **Size-only candidates (P1-3):** an unknown image whose expanded size exactly matches a partition is offered only at Low confidence with an explicit `exact size only` reason; oversized images are excluded.
+- **LZ4 and nested extensions (P1-4):** known extensions are stripped repeatedly, LZ4 frames are detected and reported as a compressed image that must be unpacked first. The app deliberately does not decompress or guess a partition for LZ4 without a verified unpacker.
+- **Analysis fingerprint and cache (P1-5):** results store a canonical path, length, timestamp and bounded header/tail fingerprint. Candidate apply and the destructive write recheck it, and the analyzer cache is bounded, evicts old entries and drops failed/cancelled work.
+- **Batch progress honesty (P2-2):** the full-flash journal now records each XML program's real LUN, label, start sector, sector count, sector size and sparse flag. Symbolic BackupGPT starts are resolved against the live GPT. Recovery shows "batch in progress — exact in-flight program unknown" instead of a fabricated current step.
+- **Generic serials (P2-3):** placeholder/generic serials are not accepted as verified physical identity, and two conflicting ContainerIds in one USB mode are rejected instead of silently choosing one.
+- **Partial-image Firehose range (P0-3):** `num_partition_sectors` now reflects the actual image size instead of the full GPT partition. Empty, unaligned and oversized images are rejected before backup or Firehose; readback verifies the written prefix and unchanged tail; any mismatch leaves `recovery-required`.
+- **QCN DIAG identity:** restore requires a non-empty ADB serial and a selected DIAG COM whose PnP instance and ContainerId match that ADB serial. Count-only matching, missing containers and ambiguous multi-port mappings are refused instead of selecting the first port; recovery repeats the same physical mapping check.
+- **Sparse header checksum:** `image_checksum` is read from the sparse header and verified by streaming CRC32 over RAW/FILL/DONT_CARE data. Analysis reports `StructuralValid`, `HeaderChecksumPresent`, `HeaderChecksumVerified`, `CrcChunksVerified` and `ContentChecksumVerified` separately.
+- **Cancellation (P1-3):** cancellation during GPT reads and full backup is rethrown instead of being converted into a missing LUN or an ordinary backup error.
+- **Sparse classification:** the analyzer derives `IsSparse` from the detected image kind, so sparse images are validated and expanded-size ranked correctly.
+- **Full Restore terminal state:** the bootable-drive command cannot be read back, so its journal step is marked `tool-reported` and the operation ends at `completed-tool-reported` instead of `verified`. All partition and GPT ranges are still read back and compared with the backup SHA-256; only the boot setting is not overclaimed.
+
+### Tests
+
+- Added regression coverage for operation-journal lifecycles and corruption, same-device backup selection, old-format rejection, full-restore resume/cancellation and identity mismatch, GPT split recovery and full-flash rollback, QCN interrupted and cancelled writes, sparse header checksums and bounded expansion/cancellation, image-analyzer classification/ranking/caching/fingerprint invalidation/A-B and size-only/LZ4 safety, generic serial rejection, symbolic BackupGPT journal ranges, manual write risk policy and exact sector-boundary writes.
+- The suite now has **80 tests**, all passing.
+- All 2.0.3 verification was offline: Debug/Release builds plus fake ADB/fastboot/EDL/QCN process runners. No physical phone was used; real `fh_loader` partial-write semantics, real Firehose recovery, Full Restore GPT recovery and Full Flash rollback after a physical cable pull remain unverified. The hardware smoke-test plan is listed in `source/README.md`.
+
+---
+
 ## [2.0.2] — 2026-12-09
 
 Manual single-partition flashing and a clearer EDL target confirmation. The payload is unchanged; the application version is 2.0.2.

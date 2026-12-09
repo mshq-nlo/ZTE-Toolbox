@@ -158,6 +158,38 @@ public static class FlashGptTests
         TestAssert.Equal(0, env.Process.Writes.Count, "no writes for a primary/backup GPT mismatch");
     }
 
+    public static async Task FullFlashJournalUsesXmlRangesAsync()
+    {
+        using var env = new TestEnvironment();
+        var disk = GptSynthetic.CreateDefault();
+        var root = NewFolder(env.Root, "xml-journal");
+        var folder = CreateUfsPackage(root, "package", disk, "NUM_DISK_SECTORS-5.", 5,
+            bootStart: 1100, bootCount: 100);
+        var plan = FlashXmlPlanner.Build(folder, EdlStorage.Ufs, requireAllLuns: false);
+        File.WriteAllBytes(Path.Combine(folder, "boot.img"),
+            SparseRaw(UfsSectorSize, new byte[UfsSectorSize]));
+
+        var hashes = await plan.ComputeImageHashesAsync(CancellationToken.None,
+            LiveTables(disk, UfsSectorSize, UfsBackupSectors));
+        var boot = hashes.Single(h => h.Label.Equals("boot_b", StringComparison.Ordinal));
+        TestAssert.Equal(1100UL, boot.StartSector,
+            "the journal uses the XML start_sector, not zero");
+        TestAssert.Equal(100UL, boot.SectorCount,
+            "the journal uses the XML num_partition_sectors, not the image length");
+        TestAssert.Equal(UfsSectorSize, boot.SectorSize,
+            "the journal keeps the XML sector size");
+        TestAssert.True(boot.Sparse, "the journal records the sparse flag");
+        var gpt = hashes.Single(h => h.Label.Equals("PrimaryGPT", StringComparison.Ordinal));
+        TestAssert.Equal(0UL, gpt.StartSector, "the GPT program keeps its real XML start");
+        TestAssert.Equal((ulong)UfsPrimarySectors, gpt.SectorCount,
+            "the GPT program keeps its real XML sector count");
+        var backupGpt = hashes.Single(h => h.Label.Equals("BackupGPT", StringComparison.Ordinal));
+        TestAssert.True(backupGpt.SymbolicStart,
+            "the journal records that BackupGPT used a symbolic start_sector");
+        TestAssert.Equal((ulong)UfsBackupStart, backupGpt.StartSector,
+            "the symbolic BackupGPT start is resolved against the live GPT before journaling");
+    }
+
     public static async Task XmlProgramMustMatchGptAsync()
     {
         using var env = new TestEnvironment();
@@ -178,6 +210,54 @@ public static class FlashGptTests
             },
             "an XML range that the package GPT does not declare must be rejected");
         TestAssert.Equal(0, env.Process.Writes.Count, "no writes for an XML/package GPT mismatch");
+    }
+
+    public static async Task MultipleXmlAndEraseAsync()
+    {
+        using var env = new TestEnvironment();
+        var disk = GptSynthetic.CreateDefault();
+        var root = NewFolder(env.Root, "multi-xml");
+        var folder = CreateUfsPackage(root, "package", disk, "NUM_DISK_SECTORS-5.", 5);
+
+        var first = XDocument.Load(Path.Combine(folder, "rawprogram0.xml"));
+        first.Root!.Add(new XElement("program",
+            new XAttribute("SECTOR_SIZE_IN_BYTES", UfsSectorSize),
+            new XAttribute("filename", "boot.img"),
+            new XAttribute("label", "boot_a"),
+            new XAttribute("physical_partition_number", 0),
+            new XAttribute("start_sector", 20),
+            new XAttribute("num_partition_sectors", 256)));
+        first.Save(Path.Combine(folder, "rawprogram0.xml"));
+
+        File.WriteAllText(Path.Combine(folder, "rawprogram1.xml"),
+            new XDocument(new XElement("data",
+                new XElement("program",
+                    new XAttribute("SECTOR_SIZE_IN_BYTES", UfsSectorSize),
+                    new XAttribute("filename", "boot.img"),
+                    new XAttribute("label", "boot_b"),
+                    new XAttribute("physical_partition_number", 1),
+                    new XAttribute("start_sector", 1100),
+                    new XAttribute("num_partition_sectors", 100)))).ToString());
+
+        var plan = FlashXmlPlanner.Build(folder, EdlStorage.Ufs, requireAllLuns: false);
+        TestAssert.Equal(2, plan.Files.Count, "both rawprogram XML files are selected");
+        TestAssert.Equal("rawprogram0.xml,rawprogram1.xml", plan.SendXmlArgument,
+            "the Firehose argument lists every selected XML file");
+
+        var hashes = await plan.ComputeImageHashesAsync(CancellationToken.None);
+        TestAssert.Equal(5, hashes.Count, "every program entry is journaled");
+        TestAssert.Equal(2, hashes.Count(h => h.Label.Equals("boot_b", StringComparison.Ordinal)),
+            "the same image referenced by two programs is journaled twice");
+        TestAssert.True(hashes.Any(h => h.Lun == 1 && h.SectorSize == UfsSectorSize),
+            "the second LUN keeps its own sector geometry");
+
+        var second = XDocument.Load(Path.Combine(folder, "rawprogram1.xml"));
+        second.Root!.Add(new XElement("erase", new XAttribute("label", "boot_b")));
+        second.Save(Path.Combine(folder, "rawprogram1.xml"));
+        await TestAssert.ThrowsAsync<InvalidOperationException>(
+            () => Task.FromResult(FlashXmlPlanner.Build(folder, EdlStorage.Ufs, requireAllLuns: false)),
+            "an <erase> element must refuse the whole package before any write");
+        TestAssert.Equal(0, env.Process.Writes.Count, "no writes for a package containing <erase>");
     }
 
     public static async Task FirmwareSymlinkEscapeAsync()
@@ -201,6 +281,29 @@ public static class FlashGptTests
             () => Task.FromResult(FlashXmlPlanner.Build(firmware, EdlStorage.Ufs, requireAllLuns: false)),
             "a firmware image reached through a symlink outside the package must be rejected");
         TestAssert.Equal(0, env.Process.Writes.Count, "no writes for a symlink escape");
+    }
+
+    private static byte[] SparseRaw(int blockSize, byte[] data)
+    {
+        if (data.Length == 0 || data.Length % blockSize != 0)
+            throw new ArgumentException("Sparse data must be a non-empty multiple of the block size.");
+        using var memory = new MemoryStream();
+        using var writer = new BinaryWriter(memory);
+        writer.Write(0xED26FF3Au);
+        writer.Write((ushort)1);
+        writer.Write((ushort)0);
+        writer.Write((ushort)28);
+        writer.Write((ushort)12);
+        writer.Write((uint)blockSize);
+        writer.Write((uint)(data.Length / blockSize));
+        writer.Write(1u);
+        writer.Write(0u);
+        writer.Write((ushort)0xCAC1);
+        writer.Write((ushort)0);
+        writer.Write((uint)(data.Length / blockSize));
+        writer.Write((uint)(12 + data.Length));
+        writer.Write(data);
+        return memory.ToArray();
     }
 
     private static string CreateUfsPackage(string parent, string name, byte[] disk,

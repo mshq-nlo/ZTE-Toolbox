@@ -28,10 +28,15 @@ public sealed class FakeProcessRunner : IProcessRunner
     public List<RecordedCommand> Commands { get; } = [];
     public List<WriteRecord> Writes { get; } = [];
     public Dictionary<(int Lun, ulong Start, ulong Sectors), byte[]> WrittenPartitions { get; } = [];
+    private readonly List<(int Lun, ulong Start, ulong Sectors, int SectorSize, byte[] Data)> _writtenRanges = [];
     public List<int> BootableDriveValues { get; } = [];
     public List<string> Reboots { get; } = [];
     public bool FailFrpWrite { get; set; }
     public bool FailAblWrite { get; set; }
+    public bool FailQcnWrite { get; set; }
+    public bool CancelQcnWrite { get; set; }
+    public int MagiskbootExitCode { get; set; }
+    public string MagiskbootOutput { get; set; } = "ANDROID! header parsed";
     public string? FailWriteLabelOnce { get; set; }
     public string? CancelAfterWriteFileName { get; set; }
     public bool GptFailLun0 { get; set; } = true;
@@ -57,6 +62,7 @@ public sealed class FakeProcessRunner : IProcessRunner
             "fh_loader.exe" => HandleFhLoader(args),
             "gpttool.exe" => HandleGptTool(args),
             "qcntool.exe" => HandleQcnTool(args),
+            "magiskboot.exe" => new ProcessResult(MagiskbootExitCode, MagiskbootOutput, "", false, false),
             _ => Ok()
         };
         return Task.FromResult(result);
@@ -151,6 +157,7 @@ public sealed class FakeProcessRunner : IProcessRunner
                 }
                 Buffer.BlockCopy(source, 0, stored, 0, source.Length);
                 WrittenPartitions[(lun, start, sectors)] = stored;
+                _writtenRanges.Add((lun, start, sectors, sectorSize, source));
 
                 if (label is "PrimaryGPT" or "BackupGPT")
                 {
@@ -185,13 +192,6 @@ public sealed class FakeProcessRunner : IProcessRunner
         var length = checked((int)(sectors * (ulong)sectorSize));
         var data = new byte[length];
 
-        if (WrittenPartitions.TryGetValue((lun, start, sectors), out var written))
-        {
-            Buffer.BlockCopy(written, 0, data, 0, Math.Min(written.Length, data.Length));
-            File.WriteAllBytes(output, data);
-            return Ok();
-        }
-
         var isGpt = fileName.StartsWith("gpt_main", StringComparison.OrdinalIgnoreCase)
                     || fileName.StartsWith("gpt_backup", StringComparison.OrdinalIgnoreCase);
         if (isGpt && lun == GptLun)
@@ -208,15 +208,46 @@ public sealed class FakeProcessRunner : IProcessRunner
             // Partition reads and backup-GPT reads: deterministic filler is enough.
             var fill = label.Equals("ZTE_READ", StringComparison.OrdinalIgnoreCase)
                 ? (byte)(0x40 + lun)
-                : (byte)0;
+                : (byte)(0x40 + lun);
             data.AsSpan().Fill(fill);
         }
 
+        OverlayWrites(data, lun, start, sectors, sectorSize);
         File.WriteAllBytes(output, data);
         return Ok();
     }
 
-    private static ProcessResult HandleQcnTool(IReadOnlyList<string> args)
+    /// <summary>
+    /// Returns the visible partition bytes after every recorded write, including
+    /// a partial write over an untouched tail. This is the same model used for
+    /// fh_loader readbacks.
+    /// </summary>
+    public byte[] ReadVirtual(int lun, ulong start, ulong sectors, int sectorSize)
+    {
+        var data = new byte[checked((int)(sectors * (ulong)sectorSize))];
+        data.AsSpan().Fill((byte)(0x40 + lun));
+        OverlayWrites(data, lun, start, sectors, sectorSize);
+        return data;
+    }
+
+    private void OverlayWrites(byte[] data, int lun, ulong start, ulong sectors, int sectorSize)
+    {
+        var readStart = checked((long)start * sectorSize);
+        var readEnd = readStart + checked((long)sectors * sectorSize);
+        foreach (var range in _writtenRanges)
+        {
+            if (range.Lun != lun || range.SectorSize != sectorSize) continue;
+            var writeStart = checked((long)range.Start * sectorSize);
+            var writeEnd = writeStart + range.Data.Length;
+            var from = Math.Max(readStart, writeStart);
+            var to = Math.Min(readEnd, writeEnd);
+            if (from >= to) continue;
+            Buffer.BlockCopy(range.Data, checked((int)(from - writeStart)), data,
+                checked((int)(from - readStart)), checked((int)(to - from)));
+        }
+    }
+
+    private ProcessResult HandleQcnTool(IReadOnlyList<string> args)
     {
         if (args.Contains("-r", StringComparer.OrdinalIgnoreCase))
         {
@@ -230,7 +261,16 @@ public sealed class FakeProcessRunner : IProcessRunner
             return new ProcessResult(0, "Reading QCN from phone... OK", "", false, false);
         }
         if (args.Contains("-w", StringComparer.OrdinalIgnoreCase))
-            return new ProcessResult(0, "Writing Data File to phone... OK", "", false, false);
+        {
+            if (CancelQcnWrite)
+            {
+                CancelQcnWrite = false;
+                throw new OperationCanceledException("QCNTool write was cancelled (simulated).");
+            }
+            return FailQcnWrite
+                ? Fail("QCNTool write failed (simulated).")
+                : new ProcessResult(0, "Writing Data File to phone... OK", "", false, false);
+        }
         return Ok();
     }
 

@@ -11,7 +11,7 @@
     <AssemblyName>ZteToolbox</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Resources\ZteToolbox.ico</ApplicationIcon>
-    <Version>2.0.2</Version>
+    <Version>2.0.3</Version>
     <Authors>ZTE Family Toolbox Native</Authors>
     <Product>ZTE Family Toolbox Native</Product>
     <Description>Native Windows toolbox for ZTE / Nubia / Red Magic devices, based on ZTE Family Toolbox 1.3.1.</Description>

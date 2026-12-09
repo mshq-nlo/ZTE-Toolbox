@@ -232,6 +232,7 @@ public static class DeviceUiTests
                  {
                      "edl.confirmTargetTitle", "edl.confirmTargetText", "edl.confirmTargetCheck",
                      "edl.confirmTargetButton", "partition.manualTitle", "partition.manualText",
+                     "nav.manualflash", "page.manualflash.subtitle", "partition.manualPickFromGpt",
                      "partition.manualNameLabel", "partition.manualImageLabel", "partition.manualBrowse",
                      "partition.manualWrite", "partition.manualHint", "partition.manualMissingName",
                      "partition.manualBadName", "partition.manualMissingImage",

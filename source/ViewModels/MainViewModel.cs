@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Windows;
 using Microsoft.Win32;
 using ZteToolbox.Models;
@@ -39,6 +41,11 @@ public sealed class MainViewModel : ObservableObject
     private string _partitionStatus = "";
     private string _manualPartitionName = "";
     private string _manualPartitionImage = "";
+    private PartitionImageAnalysis? _partitionAnalysis;
+    private string? _partitionMapFingerprint;
+    private string? _analysisGptFingerprint;
+    private CancellationTokenSource? _autoAnalysisCts;
+    private bool _isAnalyzingImage;
     private string _lastAutoProduct = "";
     private string _driverServiceState = "unknown";
     private bool _testSigningEnabled;
@@ -89,7 +96,7 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<PartitionLocation> Partitions { get; } = [];
     public ObservableCollection<LogEntry> Logs => _s.Log.Entries;
     public string LogFolder => _s.Log.LogDirectory;
-    public string ApplicationVersion => "2.0.2";
+    public string ApplicationVersion => "2.0.3";
 
     public DeviceSnapshot Device
     {
@@ -363,8 +370,112 @@ public sealed class MainViewModel : ObservableObject
     public string ManualPartitionImage
     {
         get => _manualPartitionImage;
-        set => SetProperty(ref _manualPartitionImage, value);
+        set
+        {
+            if (!SetProperty(ref _manualPartitionImage, value)) return;
+            PartitionAnalysis = null;
+            _analysisGptFingerprint = null;
+            ScheduleAutoAnalysis();
+        }
     }
+
+    public PartitionImageAnalysis? PartitionAnalysis
+    {
+        get => _partitionAnalysis;
+        private set
+        {
+            if (!SetProperty(ref _partitionAnalysis, value)) return;
+            OnPropertyChanged(nameof(HasPartitionAnalysis));
+            OnPropertyChanged(nameof(PartitionAnalysisSummary));
+            OnPropertyChanged(nameof(PartitionCandidates));
+            OnPropertyChanged(nameof(PartitionAnalysisWarnings));
+        }
+    }
+
+    public bool HasPartitionAnalysis => PartitionAnalysis is not null;
+
+    public IReadOnlyList<PartitionCandidateDisplay> PartitionCandidates =>
+        PartitionAnalysis?.Candidates
+            .Select(candidate => new PartitionCandidateDisplay(
+                candidate.Label,
+                candidate.Lun,
+                candidate.SizeText,
+                AnalysisConfidenceLabel(candidate.Confidence),
+                candidate.ReasonCodes.Count > 0
+                    ? string.Join("; ", candidate.ReasonCodes.Select(AnalysisReasonLabel))
+                    : candidate.ReasonsText))
+            .ToList() ?? [];
+
+    public IReadOnlyList<string> PartitionAnalysisWarnings =>
+        PartitionAnalysis?.WarningCodes.Select(AnalysisWarningLabel).ToList() ?? [];
+    public bool IsAnalyzingImage
+    {
+        get => _isAnalyzingImage;
+        private set => SetProperty(ref _isAnalyzingImage, value);
+    }
+
+    public string PartitionAnalysisSummary
+    {
+        get
+        {
+            var analysis = PartitionAnalysis;
+            if (analysis is null) return "";
+            var expanded = PartitionCandidate.FormatSize(analysis.ExpandedSizeBytes);
+            var original = PartitionCandidate.FormatSize(analysis.OriginalSizeBytes);
+            var sparse = analysis.IsSparse
+                ? _s.Localization.Format("analysis.sparseStatus",
+                    "Sparse: {0}. Checksum: {1}.",
+                    analysis.SparseValid ? L("analysis.valid", "valid") : L("analysis.invalid", "invalid"),
+                    AnalysisChecksumLabel(analysis.SparseChecksumStatus))
+                : L("analysis.rawImage", "Raw image");
+            var header = analysis.BootHeaderVersion is { } version
+                ? _s.Localization.Format("analysis.bootHeader", "Boot header version: {0}.", version)
+                : "";
+            return _s.Localization.Format("analysis.summary",
+                "Detected: {0}. Original: {1}. Expanded: {2}. {3} {4} Candidates: {5}.",
+                AnalysisKindLabel(analysis.Kind), original, expanded, sparse, header,
+                analysis.Candidates.Count);
+        }
+    }
+
+    private string AnalysisKindLabel(PartitionImageKind kind) => kind switch
+    {
+        PartitionImageKind.AndroidBoot => L("analysis.kind.androidBoot", "Android boot"),
+        PartitionImageKind.VendorBoot => L("analysis.kind.vendorBoot", "Android vendor_boot"),
+        PartitionImageKind.Vbmeta => L("analysis.kind.vbmeta", "AVB vbmeta"),
+        PartitionImageKind.Sparse => L("analysis.kind.sparse", "Android sparse"),
+        PartitionImageKind.Ext4 => L("analysis.kind.ext4", "ext4 filesystem"),
+        PartitionImageKind.F2fs => L("analysis.kind.f2fs", "F2FS filesystem"),
+        PartitionImageKind.Erofs => L("analysis.kind.erofs", "EROFS filesystem"),
+        PartitionImageKind.SuperContainer => L("analysis.kind.super", "dynamic super container"),
+        PartitionImageKind.PayloadPackage => L("analysis.kind.payload", "payload.bin package"),
+        PartitionImageKind.Archive => L("analysis.kind.archive", "firmware archive"),
+        _ => L("analysis.kind.unknown", "unknown")
+    };
+
+    private string AnalysisConfidenceLabel(CandidateConfidence confidence) => confidence switch
+    {
+        CandidateConfidence.High => L("analysis.confidence.high", "High"),
+        CandidateConfidence.Medium => L("analysis.confidence.medium", "Medium"),
+        _ => L("analysis.confidence.low", "Low")
+    };
+
+    private string AnalysisChecksumLabel(string status) => status switch
+    {
+        "header-checksum-verified" => L("analysis.checksum.headerVerified",
+            "header checksum verified"),
+        "header-checksum-unverified" => L("analysis.checksum.headerUnverified",
+            "header checksum mismatch"),
+        "crc32-chunks-verified" => L("analysis.checksum.crc32Chunks",
+            "CRC32 chunks verified"),
+        _ => L("analysis.checksum.notProvided", "content checksum not provided")
+    };
+
+    private string AnalysisReasonLabel(string code) =>
+        L("analysis.reason." + code, code);
+
+    private string AnalysisWarningLabel(string code) =>
+        L("analysis.warn." + code, code);
 
     public bool IncludeUserData
     {
@@ -786,7 +897,8 @@ public sealed class MainViewModel : ObservableObject
     public void SetStatus(string text) => StatusText = text;
 
     private async Task ExecuteAsync(string title, Func<CancellationToken, Task> action,
-        bool allowRecovery = false)
+        bool allowRecovery = false, bool allowDestructiveResume = false,
+        bool allowQcnRecovery = false)
     {
         if (IsBusy)
         {
@@ -803,7 +915,8 @@ public sealed class MainViewModel : ObservableObject
         _operationCts = new CancellationTokenSource();
         try
         {
-            _s.Operations.EnsureNoDestructiveRecovery(allowRecovery);
+            _s.Operations.EnsureNoDestructiveRecovery(allowRecovery, allowDestructiveResume,
+                allowQcnRecovery);
             await action(_operationCts.Token);
             if (!StatusText.Equals(L("status.cancelled", "Operation cancelled."), StringComparison.Ordinal))
                 SetStatus(L("status.done", "Done."));
@@ -875,9 +988,19 @@ public sealed class MainViewModel : ObservableObject
 
     private int RequireDiagPort()
     {
-        if (SelectedPort is { IsDiag: true, HasComPort: true } selected) return selected.Number;
-
         var candidates = Ports.Where(p => p.IsDiag && p.HasComPort).ToList();
+        if (SelectedPort is { IsDiag: true, HasComPort: true } selected)
+        {
+            var live = candidates.FirstOrDefault(p =>
+                p.TargetKey.Equals(selected.TargetKey, StringComparison.OrdinalIgnoreCase));
+            if (live is not null)
+            {
+                SelectedPort = live;
+                return live.Number;
+            }
+            SelectedPort = null;
+        }
+
         if (candidates.Count == 1)
         {
             SelectedPort = candidates[0];
@@ -993,12 +1116,98 @@ public sealed class MainViewModel : ObservableObject
         return snapshot;
     }
 
-    private async Task<QcnDeviceIdentity> GetQcnIdentityAsync(ToolboxModel model, CancellationToken ct)
+    private async Task<QcnDeviceIdentity> GetQcnIdentityAsync(ToolboxModel model,
+        PortInfo? diagPort, CancellationToken ct)
     {
         var snapshot = await _s.Detector.DetectAsync(ct);
         Device = snapshot;
-        var serial = snapshot.IsAdb ? snapshot.Serial.Trim() : "";
-        return new QcnDeviceIdentity(model.Product, serial);
+        if (snapshot.HasMultipleDevices)
+            throw new InvalidOperationException(
+                "More than one Android device is connected. Disconnect all but the target phone " +
+                "and scan again. Refusing to guess which QCN target to modify.\n\nDetected: "
+                + snapshot.AmbiguousDevices);
+        if (!snapshot.IsAdb)
+            throw new InvalidOperationException(
+                "The phone must be connected in Android with USB debugging enabled " +
+                "before a QCN operation can be bound to a physical device.");
+        var serial = snapshot.Serial.Trim();
+        if (serial.Length == 0)
+            throw new InvalidOperationException(
+                "ADB did not report a serial. The QCN operation is blocked because the DIAG " +
+                "port cannot be tied to a physical phone.");
+        await RequireAdbProductAsync(serial, model, ct);
+        ReplacePorts(snapshot);
+        diagPort = ResolveLiveDiag(snapshot, diagPort);
+        if (diagPort is null || !diagPort.IsDiag || !diagPort.HasComPort)
+            throw new InvalidOperationException(
+                "A single mapped diagnostic (DIAG) COM port is required. " +
+                "Select the correct DIAG port before continuing.");
+        if (diagPort.MappingSource is "ambiguous" or "none" or "")
+            throw new InvalidOperationException(
+                "Windows did not map the diagnostic device to exactly one COM port. " +
+                "Refusing to guess which physical phone the QCN operation would modify.");
+        var instanceId = diagPort.InstanceId?.Trim() ?? "";
+        if (instanceId.Length == 0)
+            throw new InvalidOperationException(
+                "The diagnostic port has no PnP instance id. Refusing to bind QCN data " +
+                "to a port without physical-device evidence.");
+        var container = DeviceIdentityService.PortContainer(diagPort);
+        if (string.IsNullOrWhiteSpace(container))
+            throw new InvalidOperationException(
+                "The diagnostic port has no USB PnP container id. Refusing to bind QCN data " +
+                "to a port without physical-device evidence.");
+        var adbContainer = _s.Detector.GetUsbContainerForSerial(serial);
+        if (string.IsNullOrWhiteSpace(adbContainer)
+            || !container.Equals(adbContainer, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "The ADB target and the diagnostic COM port are not proven to be the same " +
+                "physical USB device. Disconnect other phones, reconnect the target phone, " +
+                "and do not use a DIAG port that belongs to another device.");
+        SelectedPort = diagPort;
+        return new QcnDeviceIdentity(model.Product, serial, container, instanceId);
+    }
+
+    private void ReplacePorts(DeviceSnapshot snapshot)
+    {
+        var selectedInstance = SelectedPort?.InstanceId;
+        var selectedName = SelectedPort?.Name;
+        Ports.Clear();
+        foreach (var port in snapshot.Ports.OrderBy(p => p.Number))
+            Ports.Add(port);
+        SelectedPort = !string.IsNullOrWhiteSpace(selectedInstance)
+            ? Ports.FirstOrDefault(p => p.InstanceId.Equals(selectedInstance,
+                StringComparison.OrdinalIgnoreCase))
+            : null;
+        SelectedPort ??= !string.IsNullOrWhiteSpace(selectedName)
+            ? Ports.FirstOrDefault(p => p.Name.Equals(selectedName,
+                StringComparison.OrdinalIgnoreCase))
+            : null;
+        SelectedPort ??= snapshot.DiagPort ?? snapshot.EdlPort;
+    }
+
+    private static PortInfo? ResolveLiveDiag(DeviceSnapshot snapshot, PortInfo? requested)
+    {
+        if (requested is null) return snapshot.DiagPort;
+        return snapshot.Ports.FirstOrDefault(p => p.IsDiag && p.HasComPort
+                   && p.InstanceId.Equals(requested.InstanceId,
+                       StringComparison.OrdinalIgnoreCase))
+               ?? snapshot.Ports.FirstOrDefault(p => p.IsDiag && p.HasComPort
+                   && p.Name.Equals(requested.Name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private async Task<QcnVerifiedTarget> RevalidateQcnTargetAsync(ToolboxModel model,
+        QcnDeviceIdentity expected, CancellationToken ct)
+    {
+        var live = await GetQcnIdentityAsync(model,
+            SelectedPort is { IsDiag: true } selected ? selected : null, ct);
+        if (!live.Product.Equals(expected.Product, StringComparison.OrdinalIgnoreCase)
+            || !live.Serial.Equals(expected.Serial, StringComparison.OrdinalIgnoreCase)
+            || !live.UsbContainer.Equals(expected.UsbContainer, StringComparison.OrdinalIgnoreCase)
+            || !live.UsbInstanceId.Equals(expected.UsbInstanceId, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "The ADB serial, product, DIAG PnP instance or USB container changed after the " +
+                "pre-restore backup. Reconnect the same phone and start the QCN restore again.");
+        return new QcnVerifiedTarget(RequireDiagPort(), live);
     }
 
     private async Task RequireAdbProductAsync(string serial, ToolboxModel model,
@@ -1195,6 +1404,25 @@ public sealed class MainViewModel : ObservableObject
         var session = await _s.Operations.OpenSessionAsync(model, live.Number, SelectedMemory, ct);
         SetStatus(L("status.edlReady", "EDL is ready. Storage: ") + session.Memory.ToUpperInvariant());
         return session;
+    }
+
+    /// <summary>
+    /// Captures the physical-device token for the current session. The token is
+    /// built from the pre-EDL ADB/fastboot identity and the confirmed EDL PnP
+    /// container; raw serials and instance paths are never stored or logged.
+    /// </summary>
+    private DestructiveOperationIdentity? CaptureOperationIdentity(EdlSession session)
+    {
+        var preEdl = DeviceIdentityService.FromSnapshot(Device);
+        var port = Ports.FirstOrDefault(p => p.IsEdl && p.HasComPort
+                                             && p.Number == session.Port)
+                   ?? SelectedPort;
+        var identity = DeviceIdentityService.CombineWithEdl(preEdl, port);
+        if (identity is not null)
+            _s.Log.Info("identity",
+                $"Operation identity {DeviceIdentityService.ShortToken(identity)} " +
+                $"source={identity.Source} confidence={identity.Confidence}.");
+        return identity;
     }
 
     public Task UnlockBootloaderAsync() => ExecuteAsync(
@@ -1586,6 +1814,14 @@ public sealed class MainViewModel : ObservableObject
 
     public async Task CheckPendingRestoreAsync()
     {
+        var destructive = _s.Operations.GetDestructiveOperationState();
+        if (destructive.Status != DestructiveOperationStatus.Missing
+            && await HandleDestructiveOperationRecoveryAsync(destructive))
+            return;
+        var qcn = _s.Operations.GetQcnOperationState();
+        if (qcn.Status != QcnOperationStatus.Missing
+            && await HandleQcnOperationRecoveryAsync(qcn))
+            return;
         var state = _s.Operations.GetPendingRestoreState();
         if (state.Status == PendingRestoreStatus.Missing) return;
         if (state.Status == PendingRestoreStatus.Corrupt)
@@ -1658,6 +1894,218 @@ public sealed class MainViewModel : ObservableObject
         }, allowRecovery: true);
     }
 
+    /// <summary>
+    /// Startup recovery for a QCN restore that reached write-started. The rollback
+    /// file, its hash, its backup metadata and the physical-device identity are all
+    /// revalidated by QcnService before QCNTool is allowed to write it back.
+    /// </summary>
+    private async Task<bool> HandleQcnOperationRecoveryAsync(QcnOperationState state)
+    {
+        if (state.Status == QcnOperationStatus.Corrupt)
+        {
+            _s.Log.Error("recovery", "Corrupt QCN operation journal: " + state.Error);
+            MessageBox.Show(
+                _s.Localization.Format("recovery.qcnCorrupt",
+                    "The QCN operation journal is corrupt. New destructive writes are blocked.\n\nKeep this file for manual recovery:\n{0}\n\n{1}",
+                    _s.Operations.QcnOperationJournalPath, state.Error),
+                L("recovery.qcnTitle", "QCN restore requires recovery"),
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return true;
+        }
+
+        var journal = state.Journal;
+        if (journal is null) return true;
+        if (state.Status is QcnOperationStatus.Prepared
+            or QcnOperationStatus.CompletedToolReported)
+        {
+            _s.Log.Info("recovery",
+                $"Previous QCN operation is in terminal state {journal.State}; no recovery is required.");
+            return false;
+        }
+
+        var rollback = string.IsNullOrWhiteSpace(journal.RollbackFile)
+            ? "—" : journal.RollbackFile;
+        var details = _s.Localization.Format("recovery.qcnText",
+            "Product: {0}\nState: {1}\nInput: {2}\nRollback backup: {3}",
+            journal.Product, journal.State, journal.InputFile, rollback);
+        var resume = MessageBox.Show(
+            details + "\n\n" + L("recovery.qcnPrompt",
+                "Connect the same physical phone in Android with USB debugging enabled and a DIAG port available, then press Yes to revalidate the journal, the rollback hash and the device identity, and write the pre-restore QCN backup. Press No to keep the journal and do nothing."),
+            L("recovery.qcnTitle", "QCN restore requires recovery"),
+            MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+        if (resume != MessageBoxResult.Yes) return true;
+
+        var model = _s.Models.Find(journal.Product);
+        if (model is null)
+        {
+            MessageBox.Show(
+                _s.Localization.Format("recovery.modelMissing",
+                    "The model '{0}' from the operation journal is not present in dev.csv.",
+                    journal.Product),
+                L("recovery.qcnTitle", "QCN restore requires recovery"),
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return true;
+        }
+        SelectedModel = model;
+
+        await ExecuteAsync(L("recovery.qcnTitle", "QCN restore requires recovery"), async ct =>
+        {
+            await RequireAdbAsync(model, ct);
+            var identity = await GetQcnIdentityAsync(model,
+                SelectedPort is { IsDiag: true } selected ? selected : null, ct);
+            var diagPort = RequireDiagPort();
+            await _s.Qcn.RecoverRollbackAsync(diagPort, journal, identity, ct);
+            MessageBox.Show(L("recovery.qcnDone",
+                    "The pre-restore QCN backup was written. QCNTool does not read NV content back; verify the modem manually before clearing the journal."),
+                L("recovery.qcnTitle", "QCN restore requires recovery"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+        }, allowRecovery: true, allowQcnRecovery: true);
+        return true;
+    }
+
+    /// <summary>
+    /// Startup recovery for a whole Full Flash/Full Restore operation. Only Full
+    /// Restore can be resumed automatically, and only after every input hash, the
+    /// live GPT and the physical-device identity are revalidated. A Full Flash
+    /// journal is never cleared by this method.
+    /// </summary>
+    private async Task<bool> HandleDestructiveOperationRecoveryAsync(
+        DestructiveOperationState state)
+    {
+        if (state.Status == DestructiveOperationStatus.Corrupt)
+        {
+            _s.Log.Error("recovery", "Corrupt destructive operation journal: " + state.Error);
+            MessageBox.Show(
+                _s.Localization.Format("recovery.destructiveCorrupt",
+                    "The destructive operation journal is corrupt. New writes are blocked.\n\nKeep this file for manual recovery:\n{0}\n\n{1}",
+                    _s.Operations.DestructiveOperationJournalPath, state.Error),
+                L("recovery.destructiveTitle", "Unfinished destructive operation"),
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return true;
+        }
+
+        var journal = state.Journal;
+        if (journal is null) return true;
+        if (state.Status is DestructiveOperationStatus.Verified
+            or DestructiveOperationStatus.CompletedToolReported
+            or DestructiveOperationStatus.RolledBack)
+        {
+            _s.Log.Info("recovery",
+                $"Previous {journal.OperationType} operation is in terminal state {journal.State}; " +
+                "no recovery is required.");
+            return false;
+        }
+
+        var stepName = journal.CurrentStepIndex >= 0 && journal.CurrentStepIndex < journal.Steps.Count
+            ? journal.Steps[journal.CurrentStepIndex].Name
+            : "—";
+        var rollback = string.IsNullOrWhiteSpace(journal.RollbackBackupFolder)
+            ? "—" : journal.RollbackBackupFolder;
+        var batchUnknown = journal.OperationType == DestructiveOperationTypes.FullFlash
+                           && state.Status is DestructiveOperationStatus.WriteStarted
+                               or DestructiveOperationStatus.RecoveryRequired;
+        var details = batchUnknown
+            ? _s.Localization.Format("recovery.destructiveTextBatch",
+                "Operation: {0}\nModel: {1} ({2})\nStorage: {3}\nState: {4}\nProgress: {5}\nAll {6} XML program(s) are unconfirmed until readback or rollback.\nSource: {7}\nRollback backup: {8}",
+                journal.OperationType, journal.Model, journal.Product, journal.Memory,
+                journal.State,
+                L("recovery.flashBatchUnknown",
+                    "batch in progress — exact in-flight program unknown"),
+                journal.Steps.Count, journal.SourceFolder, rollback)
+            : _s.Localization.Format("recovery.destructiveText",
+                "Operation: {0}\nModel: {1} ({2})\nStorage: {3}\nState: {4}\nCurrent step: {5}/{6} — {7}\nSource: {8}\nRollback backup: {9}",
+                journal.OperationType, journal.Model, journal.Product, journal.Memory,
+                journal.State, Math.Min(journal.CurrentStepIndex + 1, journal.Steps.Count),
+                journal.Steps.Count, stepName, journal.SourceFolder, rollback);
+
+        if (journal.OperationType == DestructiveOperationTypes.FullRestore)
+        {
+            var resume = MessageBox.Show(
+                details + "\n\n" + L("recovery.restorePrompt",
+                    "Reconnect the same physical phone in EDL (9008) mode and press Yes to verify every input, the live GPT and the device identity, then resume only the steps that do not already match the backup. Press No to keep the journal and do nothing."),
+                L("recovery.destructiveTitle", "Unfinished destructive operation"),
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (resume != MessageBoxResult.Yes) return true;
+
+            var model = _s.Models.Find(journal.Product);
+            if (model is null)
+            {
+                MessageBox.Show(
+                    _s.Localization.Format("recovery.modelMissing",
+                        "The model '{0}' from the operation journal is not present in dev.csv.",
+                        journal.Product),
+                    L("recovery.destructiveTitle", "Unfinished destructive operation"),
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return true;
+            }
+            SelectedModel = model;
+            await ExecuteAsync(L("recovery.resumeTitle", "Resume full restore"), async ct =>
+            {
+                var session = await OpenEdlSessionAsync(model, ct);
+                var identity = CaptureOperationIdentity(session)
+                    ?? throw new InvalidOperationException(L("identity.unavailable",
+                        "The physical identity of this phone could not be verified. Resume is blocked."));
+                await _s.Operations.ResumeFullRestoreAsync(session, model, model.IsAB,
+                    CreateProgress(), ct, identity);
+                await _s.Edl.RebootToSystemAsync(session.Port, session.Memory,
+                    session.WorkDirectory, ct);
+                MessageBox.Show(L("recovery.resumeDone",
+                        "The full restore was resumed. Partition and GPT data was read back and verified " +
+                        "against the backup SHA-256 values; the bootable-drive setting was only reported by the tool."),
+                    L("recovery.resumeTitle", "Resume full restore"),
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+            }, allowRecovery: true, allowDestructiveResume: true);
+            return true;
+        }
+
+        if (journal.OperationType == DestructiveOperationTypes.FullFlash)
+        {
+            var rollbackChoice = MessageBox.Show(
+                details + "\n\n" + L("recovery.flashRollbackPrompt",
+                    "Reconnect the same physical phone in EDL (9008) mode and press Yes to restore the pre-flash backup. Every partition and both GPT copies will be written and read back against the backup SHA-256. Press No to keep the journal and do nothing."),
+                L("recovery.destructiveTitle", "Unfinished destructive operation"),
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (rollbackChoice != MessageBoxResult.Yes) return true;
+
+            var model = _s.Models.Find(journal.Product);
+            if (model is null)
+            {
+                MessageBox.Show(
+                    _s.Localization.Format("recovery.modelMissing",
+                        "The model '{0}' from the operation journal is not present in dev.csv.",
+                        journal.Product),
+                    L("recovery.destructiveTitle", "Unfinished destructive operation"),
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return true;
+            }
+            SelectedModel = model;
+            await ExecuteAsync(L("recovery.flashRollbackTitle", "Roll back interrupted full flash"),
+                async ct =>
+                {
+                    var session = await OpenEdlSessionAsync(model, ct);
+                    var identity = CaptureOperationIdentity(session)
+                        ?? throw new InvalidOperationException(L("identity.unavailable",
+                            "The physical identity of this phone could not be verified. Rollback is blocked."));
+                    await _s.Operations.RollbackInterruptedFlashAsync(session, model, model.IsAB,
+                        CreateProgress(), ct, identity);
+                    await _s.Edl.RebootToSystemAsync(session.Port, session.Memory,
+                        session.WorkDirectory, ct);
+                    MessageBox.Show(L("recovery.flashRollbackDone",
+                            "The interrupted full flash was rolled back from the pre-flash backup. Every partition and both GPT copies were read back and verified against the backup SHA-256 values."),
+                        L("recovery.flashRollbackTitle", "Roll back interrupted full flash"),
+                        MessageBoxButton.OK, MessageBoxImage.Information);
+                }, allowRecovery: true, allowDestructiveResume: true);
+            return true;
+        }
+
+        MessageBox.Show(
+            details + "\n\n" + L("recovery.fullFlashText",
+                "A destructive operation started writing but was not verified. Automatic continuation is not offered. The journal and rollback backup are kept, and new destructive operations stay blocked. Do not start another flash or manual write."),
+            L("recovery.destructiveTitle", "Unfinished destructive operation"),
+            MessageBoxButton.OK, MessageBoxImage.Error);
+        return true;
+    }
+
     public Task RestoreUnlockFolderAsync()
     {
         var dialog = new OpenFolderDialog { Title = L("unlock.pickBackup", "Select an unlock safety backup folder") };
@@ -1708,11 +2156,6 @@ public sealed class MainViewModel : ObservableObject
         var plan = ToolboxOperations.BuildFlashPlan(folder, expectedMemory, requireAllLuns: true);
         plan.ValidateForMemory(expectedMemory);
 
-        var requiredBackup = _s.Operations.FindLatestCompleteBackup(model.Product, expectedMemory)
-            ?? throw new InvalidOperationException(
-                "A complete full EDL backup of this model is required before a full flash. " +
-                "Run 'Full EDL backup' first and wait until it completes.");
-
         string? archiveSha = null;
         if (File.Exists(FlashSource))
         {
@@ -1724,6 +2167,16 @@ public sealed class MainViewModel : ObservableObject
 
         SetStatus(L("flash.preflight", "Hashing firmware XML and images before flashing..."));
         var snapshot = await plan.ComputeSnapshotAsync(ct);
+        var session = await OpenEdlSessionAsync(model, ct);
+        var identity = CaptureOperationIdentity(session)
+            ?? throw new InvalidOperationException(L("identity.unavailable",
+                "The physical identity of this phone could not be verified. Full flash is blocked " +
+                "because a same-device rollback backup cannot be guaranteed."));
+        var requiredBackup = _s.Operations.FindLatestCompleteBackup(model.Product, session.Memory,
+                                 identity)
+            ?? throw new InvalidOperationException(L("backup.sameDeviceRequired",
+                "No complete full EDL backup taken from this exact physical phone is available. " +
+                "Run 'Full EDL backup' on this phone first and wait until it completes."));
         var preflightFolder = Path.Combine(_s.Paths.BackupRoot, "flash-preflight");
         Directory.CreateDirectory(preflightFolder);
         var reportFile = Path.Combine(preflightFolder,
@@ -1748,9 +2201,8 @@ public sealed class MainViewModel : ObservableObject
             $"Preflight: {snapshot.XmlFiles.Count} XML file(s) and {snapshot.Images.Count} image(s) " +
             $"hashed for {model.Product}; backup {requiredBackup.BackupFolder}; report {reportFile}");
 
-        var session = await OpenEdlSessionAsync(model, ct);
         await _s.Operations.FlashXmlFolderAsync(session, plan, snapshot, requiredBackup, model.IsAB,
-            ct, CreateProgress());
+            ct, CreateProgress(), model, identity);
         await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
         MessageBox.Show(L("flash.done", "Full flash completed. The phone is rebooting."),
             L("op.fullFlash", "EDL full flash"), MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1765,12 +2217,38 @@ public sealed class MainViewModel : ObservableObject
                 destructive: false))
             return;
         var session = await OpenEdlSessionAsync(model, ct);
+        var identity = CaptureOperationIdentity(session);
+        if (identity is null)
+            _s.Log.Warn("identity",
+                "No provable physical-device identity is available. Device-specific partitions " +
+                "will be excluded from this backup.");
         SetStatus(L("backup.readingSlot", "Reading current slot..."));
         var slot = await _s.Operations.GetCurrentSlotEdlAsync(session, ct) ?? (Device.Slot is { Length: > 0 } s ? s : "a");
-        var manifest = await _s.Operations.BackupAllAsync(session, model, slot, IncludeUserData, CreateProgress(), ct);
-        MessageBox.Show(
-            L("backup.done", "Backup complete:") + "\n\n" + manifest.Product + "\n" + manifest.BackupFolder,
-            L("op.backup", "Full EDL backup"), MessageBoxButton.OK, MessageBoxImage.Information);
+        var manifest = await _s.Operations.BackupAllAsync(session, model, slot, IncludeUserData,
+            CreateProgress(), ct, identity);
+        var excludedUserdata = manifest.ExcludedPartitions
+            .Where(name => name.Equals("userdata", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var excludedDeviceSpecific = manifest.ExcludedDeviceSpecificPartitions.ToList();
+        var excludedOther = manifest.ExcludedPartitions
+            .Except(excludedUserdata, StringComparer.OrdinalIgnoreCase)
+            .Except(excludedDeviceSpecific, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        string ListText(IReadOnlyList<string> names) => names.Count == 0
+            ? L("backup.none", "none")
+            : string.Join(", ", names.OrderBy(name => name, StringComparer.OrdinalIgnoreCase));
+        var identityText = manifest.DeviceIdentity is { Verified: true }
+            ? L("backup.identityVerified", "verified physical-device fingerprint")
+            : L("backup.identityUnverified",
+                "unverified; device-specific partitions were excluded");
+        var message = _s.Localization.Format("backup.doneDetail",
+            "Backup complete:\n\n{0}\n{1}\n\nCompleteness: {2}.\nSaved: {3} of {4} policy-permitted partitions.\nDevice identity: {5}\n\nExcluded userdata: {6}\nExcluded device identity / calibration / modem NV: {7}\nOther policy exclusions: {8}\n\nThis is not a raw image of every memory region.",
+            manifest.Product, manifest.BackupFolder,
+            L("backup.scopePolicy", "policy-permitted partitions, not every memory region"),
+            manifest.Partitions.Count, manifest.ExpectedPartitions, identityText,
+            ListText(excludedUserdata), ListText(excludedDeviceSpecific), ListText(excludedOther));
+        MessageBox.Show(message, L("op.backup", "Full EDL backup"),
+            MessageBoxButton.OK, MessageBoxImage.Information);
     });
 
     public Task RestoreFullBackupAsync()
@@ -1793,8 +2271,15 @@ public sealed class MainViewModel : ObservableObject
                 await _s.Operations.RestoreUnlockBackupAsync(session, folder, unlock, model, ct);
                 return;
             }
-            await _s.Operations.RestoreAllAsync(session, folder, model, model.IsAB, CreateProgress(), ct);
+            var identity = CaptureOperationIdentity(session)
+                ?? throw new InvalidOperationException(L("identity.unavailable",
+                    "The physical identity of this phone could not be verified. Full restore is blocked."));
+            await _s.Operations.RestoreAllAsync(session, folder, model, model.IsAB, CreateProgress(),
+                ct, identity);
             await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
+            SetStatus(L("backup.restoreDone",
+                "Restore finished: partition and GPT data was read back and verified; " +
+                "the bootable-drive setting was only reported by the tool."));
         });
     }
 
@@ -1810,9 +2295,13 @@ public sealed class MainViewModel : ObservableObject
                      .OrderBy(p => p.Lun).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase))
             Partitions.Add(p);
         SelectedPartition = Partitions.FirstOrDefault();
+        _partitionMapFingerprint = ComputePartitionFingerprint(Partitions);
+        _analysisGptFingerprint = null;
+        PartitionAnalysis = null;
         PartitionStatus = _s.Localization.Format("partition.loaded", "Loaded {0} partitions.", Partitions.Count);
         _s.Settings.Current.LastImageFolder = session.WorkDirectory;
         _s.Settings.Save();
+        if (!string.IsNullOrWhiteSpace(ManualPartitionImage)) ScheduleAutoAnalysis();
     });
 
     public Task ReadSelectedPartitionAsync()
@@ -1863,21 +2352,230 @@ public sealed class MainViewModel : ObservableObject
         };
         if (dialog.ShowDialog() != true) return Task.CompletedTask;
         var file = dialog.FileName;
-        if (!Confirm(L("op.writePartition", "Write partition"),
-                _s.Localization.Format("partition.writeConfirm",
-                    "Write {0} to partition {1}?\n\nLUN: {2}\nOffset: {3}\nSize: {4}\n\nA wrong image can hard-brick the phone.",
-                    file, part.Name, part.Lun, part.StartSector, part.SizeText), destructive: true))
+        try
+        {
+            PartitionWriteGuard.EnsureWritableImage(file, allowSparse: false);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(_s.Localization.Format("partition.manualUnsafe",
+                    "This file cannot be written as a raw partition image:\n{0}", ex.Message),
+                L("op.writePartition", "Write partition"),
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return Task.CompletedTask;
+        }
+        var confirmText = _s.Localization.Format("partition.writeConfirm",
+            "Write {0} to partition {1}?\n\nLUN: {2}\nOffset: {3}\nSize: {4}\n\nA wrong image can hard-brick the phone.",
+            file, part.Name, part.Lun, part.StartSector, part.SizeText);
+        if (!ConfirmPartitionWrite(part, L("op.writePartition", "Write partition"), confirmText))
             return Task.CompletedTask;
         return ExecuteAsync(L("op.writePartition", "Write partition"), async ct =>
         {
             var model = RequireModel();
             var session = await OpenEdlSessionAsync(model, ct);
             var current = await _s.Operations.ResolveCurrentPartitionAsync(session, part, ct);
-            await _s.Operations.WriteUserPartitionAsync(session, model, current, file, ct);
+            var identity = CaptureOperationIdentity(session);
+            await _s.Operations.WriteUserPartitionAsync(session, model, current, file, ct, identity);
             PartitionStatus = L("partition.writeDone", "Written: ") + current.Name;
             MessageBox.Show(L("partition.rebootHint", "Partition written. Reboot the phone to apply the change."),
                 L("op.writePartition", "Write partition"), MessageBoxButton.OK, MessageBoxImage.Information);
         });
+    }
+
+    private void ScheduleAutoAnalysis()
+    {
+        _autoAnalysisCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _autoAnalysisCts = cts;
+        _ = AutoAnalyzeAfterDelayAsync(cts);
+    }
+
+    private async Task AutoAnalyzeAfterDelayAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(550, cts.Token);
+            var image = ManualPartitionImage.Trim().Trim('"');
+            if (image.Length == 0) return;
+            string full;
+            try { full = Path.GetFullPath(image); }
+            catch { return; }
+            if (!File.Exists(full) || Partitions.Count == 0 || SelectedModel is null)
+            {
+                if (Partitions.Count == 0)
+                    SetStatus(L("analysis.loadGptFirst",
+                        "Read the live partition table first, so candidates are based on the current GPT."));
+                return;
+            }
+            IsAnalyzingImage = true;
+            try
+            {
+                SetStatus(L("analysis.autoRunning",
+                    "Detecting the image type and building candidates from the current GPT..."));
+                var analysis = await _s.ImageAnalyzer.AnalyzeAsync(full, Partitions.ToList(),
+                    SelectedModel, cts.Token);
+                if (cts.IsCancellationRequested) return;
+                var current = ManualPartitionImage.Trim().Trim('"');
+                if (!File.Exists(current)
+                    || !Path.GetFullPath(current).Equals(full, StringComparison.OrdinalIgnoreCase))
+                    return;
+                PartitionAnalysis = analysis;
+                _analysisGptFingerprint = _partitionMapFingerprint
+                                          ?? ComputePartitionFingerprint(Partitions);
+                SetStatus(analysis.Candidates.Count == 0
+                    ? L("analysis.noCandidate", "No safe GPT candidate was found.")
+                    : _s.Localization.Format("analysis.done",
+                        "Analysis finished: {0} candidate(s).", analysis.Candidates.Count));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                SetStatus(ex.Message);
+            }
+            finally
+            {
+                IsAnalyzingImage = false;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_autoAnalysisCts, cts)) _autoAnalysisCts = null;
+            cts.Dispose();
+        }
+    }
+
+    public Task AnalyzePartitionImageAsync()
+    {
+        _autoAnalysisCts?.Cancel();
+        var image = ManualPartitionImage.Trim().Trim('"');
+        if (image.Length == 0)
+        {
+            MessageBox.Show(L("partition.manualMissingImage",
+                    "Select an image file or enter its full path."),
+                L("analysis.title", "Analyze image"), MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+        string fullPath;
+        try { fullPath = Path.GetFullPath(image); }
+        catch
+        {
+            MessageBox.Show(L("partition.manualMissingImage",
+                    "Select an image file or enter its full path."),
+                L("analysis.title", "Analyze image"), MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+        if (!File.Exists(fullPath))
+        {
+            MessageBox.Show(_s.Localization.Format("partition.manualImageNotFound",
+                    "Image file not found:\n{0}", fullPath),
+                L("analysis.title", "Analyze image"), MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return Task.CompletedTask;
+        }
+        if (Partitions.Count == 0)
+        {
+            MessageBox.Show(L("analysis.loadGptFirst",
+                    "Read the live partition table first, so candidates are based on the current GPT."),
+                L("analysis.title", "Analyze image"), MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return Task.CompletedTask;
+        }
+
+        return ExecuteAsync(L("analysis.title", "Analyze image"), async ct =>
+        {
+            var model = RequireModel();
+            IsAnalyzingImage = true;
+            try
+            {
+                SetStatus(L("analysis.running", "Analyzing the image header and live GPT..."));
+                var analysis = await _s.ImageAnalyzer.AnalyzeAsync(fullPath, Partitions.ToList(),
+                    model, ct);
+                PartitionAnalysis = analysis;
+                _analysisGptFingerprint = _partitionMapFingerprint
+                                          ?? ComputePartitionFingerprint(Partitions);
+                _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(fullPath);
+                _s.Settings.Save();
+                PartitionStatus = analysis.Candidates.Count == 0
+                    ? L("analysis.noCandidate", "No safe GPT candidate was found.")
+                    : _s.Localization.Format("analysis.done", "Analysis finished: {0} candidate(s).",
+                        analysis.Candidates.Count);
+            }
+            finally
+            {
+                IsAnalyzingImage = false;
+            }
+        });
+    }
+
+    public void UsePartitionCandidate(string label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return;
+        if (PartitionAnalysis is not { } analysis
+            || !analysis.Candidates.Any(c => c.Label.Equals(label, StringComparison.Ordinal)))
+            return;
+        if (!IsAnalysisCurrent(analysis, out var reason))
+        {
+            InvalidateAnalysis();
+            MessageBox.Show(reason, L("analysis.title", "Analyze image"),
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        ManualPartitionName = label;
+        SetStatus(_s.Localization.Format("analysis.applied",
+            "Candidate {0} copied to the partition name field. Nothing was written.", label));
+    }
+
+    private bool IsAnalysisCurrent(PartitionImageAnalysis analysis, out string reason)
+    {
+        reason = "";
+        var image = ManualPartitionImage.Trim().Trim('"');
+        if (image.Length == 0 || !File.Exists(image))
+        {
+            reason = L("analysis.imageChanged",
+                "The image file changed or disappeared after the analysis. Analyze it again.");
+            return false;
+        }
+        var full = Path.GetFullPath(image);
+        if (!Path.GetFullPath(analysis.SourcePath).Equals(full, StringComparison.OrdinalIgnoreCase)
+            || analysis.FileFingerprint is not { } fingerprint
+            || !fingerprint.Matches(full))
+        {
+            reason = L("analysis.imageChanged",
+                "The image file changed after the analysis. Analyze it again before using a candidate.");
+            return false;
+        }
+        var gpt = _partitionMapFingerprint ?? ComputePartitionFingerprint(Partitions);
+        if (_analysisGptFingerprint is not null
+            && !_analysisGptFingerprint.Equals(gpt, StringComparison.Ordinal))
+        {
+            reason = L("analysis.gptChanged",
+                "The live GPT changed after the image analysis. The suggestion is stale. " +
+                "Read the partition table and analyze the image again.");
+            return false;
+        }
+        return true;
+    }
+
+    private void InvalidateAnalysis()
+    {
+        PartitionAnalysis = null;
+        _analysisGptFingerprint = null;
+    }
+
+    private static string ComputePartitionFingerprint(IEnumerable<PartitionLocation> partitions)
+    {
+        var text = string.Join('\n', partitions
+            .OrderBy(p => p.Lun)
+            .ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(p => $"{p.Lun}|{p.Name}|{p.StartSector}|{p.SectorCount}|{p.SectorSize}"));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
     }
 
     public void BrowseManualPartitionImage()
@@ -1891,12 +2589,15 @@ public sealed class MainViewModel : ObservableObject
         };
         if (dialog.ShowDialog() != true) return;
         ManualPartitionImage = dialog.FileName;
+        PartitionAnalysis = null;
+        _analysisGptFingerprint = null;
         _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(dialog.FileName);
         _s.Settings.Save();
     }
 
     public Task WriteManualPartitionAsync()
     {
+        _autoAnalysisCts?.Cancel();
         var requestedName = ManualPartitionName.Trim();
         var image = ManualPartitionImage.Trim().Trim('"');
         if (requestedName.Length == 0)
@@ -1947,7 +2648,7 @@ public sealed class MainViewModel : ObservableObject
         long imageSize;
         if (isSparse)
         {
-            try { imageSize = SparseImage.Validate(fullPath).ExpandedSize; }
+            try { imageSize = SparseImage.GetDeclaredExpandedSize(fullPath); }
             catch (Exception ex)
             {
                 MessageBox.Show(_s.Localization.Format("partition.manualSparse",
@@ -1965,6 +2666,27 @@ public sealed class MainViewModel : ObservableObject
                 MessageBoxButton.OK, MessageBoxImage.Warning);
             return Task.CompletedTask;
         }
+        try
+        {
+            PartitionWriteGuard.EnsureWritableImage(fullPath, allowSparse: true);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(_s.Localization.Format("partition.manualUnsafe",
+                    "This file cannot be written as a raw partition image:\n{0}", ex.Message),
+                L("partition.manualTitle", "Flash a single partition"),
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return Task.CompletedTask;
+        }
+
+        if (PartitionAnalysis is { } analyzed
+            && !IsAnalysisCurrent(analyzed, out var staleReason))
+        {
+            InvalidateAnalysis();
+            MessageBox.Show(staleReason, L("partition.manualTitle", "Flash a single partition"),
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return Task.CompletedTask;
+        }
 
         return ExecuteAsync(L("partition.manualTitle", "Flash a single partition"), async ct =>
         {
@@ -1972,6 +2694,15 @@ public sealed class MainViewModel : ObservableObject
             var session = await OpenEdlSessionAsync(model, ct);
             SetStatus(L("partition.manualReading", "Reading the live partition table..."));
             var tables = await _s.Operations.ReadPartitionMapAsync(session, ct);
+            if (_analysisGptFingerprint is not null)
+            {
+                var liveFingerprint = ComputePartitionFingerprint(
+                    tables.SelectMany(t => t.Partitions));
+                if (!_analysisGptFingerprint.Equals(liveFingerprint, StringComparison.Ordinal))
+                    throw new InvalidOperationException(L("analysis.gptChanged",
+                        "The live GPT changed after the image analysis. The suggestion is stale. " +
+                        "Read the partition table and analyze the image again."));
+            }
             var part = ToolboxOperations.FindPartition(tables, requestedName)
                 ?? throw new InvalidOperationException(_s.Localization.Format(
                     "partition.manualNotFound",
@@ -1986,6 +2717,24 @@ public sealed class MainViewModel : ObservableObject
                     "partition.manualTooLarge",
                     "Image is {0} bytes, but partition {1} is only {2} bytes. Choose a smaller image or the correct partition.",
                     imageSize, part.Name, part.SizeBytes));
+            if (isSparse)
+            {
+                SetStatus(L("partition.manualValidatingSparse",
+                    "Validating the sparse image within the target partition limit..."));
+                SparseImageInfo sparseInfo;
+                try
+                {
+                    sparseInfo = await Task.Run(
+                        () => SparseImage.Validate(fullPath, ct, part.SizeBytes), ct);
+                }
+                catch (InvalidDataException ex)
+                {
+                    throw new InvalidOperationException(_s.Localization.Format(
+                        "partition.manualSparse",
+                        "The sparse image is invalid:\n{0}", ex.Message), ex);
+                }
+                imageSize = sparseInfo.ExpandedSize;
+            }
 
             var confirmText = _s.Localization.Format("partition.manualConfirm",
                 "Write {0} to partition {1}?\n\nLUN: {2}\nStart sector: {3}\nPartition size: {4}\nImage size: {5} bytes\n\nA complete pre-write backup of the partition will be created first. A wrong image can hard-brick the phone.",
@@ -1996,10 +2745,17 @@ public sealed class MainViewModel : ObservableObject
             if (imageSize < part.SizeBytes)
                 confirmText += "\n\n" + L("partition.manualPartialWarning",
                     "The image is smaller than the partition. It will be written at the start; the remaining bytes will stay unchanged.");
-            if (!Confirm(L("op.writePartition", "Write partition"), confirmText, destructive: true))
+            if (PartitionAnalysis is { } currentAnalysis
+                && !IsAnalysisCurrent(currentAnalysis, out var changedReason))
+                throw new InvalidOperationException(changedReason);
+            if (!ConfirmPartitionWrite(part, L("op.writePartition", "Write partition"), confirmText))
                 throw new OperationCanceledException();
+            if (PartitionAnalysis is { } confirmedAnalysis
+                && !IsAnalysisCurrent(confirmedAnalysis, out var confirmedReason))
+                throw new InvalidOperationException(confirmedReason);
 
-            await _s.Operations.WriteManualPartitionAsync(session, model, part, fullPath, ct);
+            var identity = CaptureOperationIdentity(session);
+            await _s.Operations.WriteManualPartitionAsync(session, model, part, fullPath, ct, identity);
             _s.Settings.Current.LastImageFolder = Path.GetDirectoryName(fullPath);
             _s.Settings.Save();
             ManualPartitionName = part.Name;
@@ -2463,19 +3219,33 @@ public sealed class MainViewModel : ObservableObject
     public Task EnableDiagAsync() => ExecuteAsync(L("op.enableDiag", "Enable diagnostic mode"), async ct =>
     {
         var adb = await RequireAdbAsync(null, ct, requireRoot: true);
+        var adbContainer = _s.Detector.GetUsbContainerForSerial(adb.Serial.Trim())
+            ?? throw new InvalidOperationException(
+                "Windows did not expose a USB PnP container for the ADB target. " +
+                "The diagnostic port cannot be bound to this phone; refusing to guess.");
         SetStatus(L("qcn.enabling", "Switching USB to diagnostic mode..."));
         await _s.Adb.ShellAsync(adb.Serial, "su -c 'setprop sys.usb.config diag,adb'", ct,
             TimeSpan.FromSeconds(30));
         for (var i = 0; i < 20; i++)
         {
             ct.ThrowIfCancellationRequested();
-            var port = _s.Detector.GetPorts().FirstOrDefault(p => p.IsDiag);
-            if (port is not null)
+            var candidates = _s.Detector.GetPorts()
+                .Where(p => p.IsDiag && p.HasComPort
+                            && p.MappingSource is not ("ambiguous" or "none" or ""))
+                .ToList();
+            var matched = candidates
+                .Where(p => p.ContainerId.Equals(adbContainer, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (matched.Count == 1)
             {
-                SelectedPort = port;
-                SetStatus(L("qcn.diagReady", "Diagnostic port: ") + port.Name);
+                SelectedPort = matched[0];
+                SetStatus(L("qcn.diagReady", "Diagnostic port: ") + matched[0].Name);
                 return;
             }
+            if (matched.Count > 1)
+                throw new InvalidOperationException(
+                    "More than one diagnostic COM port claims the same USB container as the " +
+                    "ADB target. Refusing to guess which port to use.");
             await Task.Delay(1000, ct);
         }
         throw new TimeoutException(L("qcn.diagTimeout",
@@ -2496,7 +3266,8 @@ public sealed class MainViewModel : ObservableObject
         return ExecuteAsync(L("op.qcnBackup", "QCN backup"), async ct =>
         {
             var model = RequireModel();
-            var identity = await GetQcnIdentityAsync(model, ct);
+            var identity = await GetQcnIdentityAsync(model,
+                SelectedPort is { IsDiag: true } selected ? selected : null, ct);
             var port = RequireDiagPort();
             await _s.Qcn.BackupAsync(port, file, identity, ct);
             _s.Settings.Current.LastQcnFolder = Path.GetDirectoryName(file);
@@ -2523,7 +3294,8 @@ public sealed class MainViewModel : ObservableObject
         return ExecuteAsync(L("op.qcnRestore", "QCN restore"), async ct =>
         {
             var model = RequireModel();
-            var identity = await GetQcnIdentityAsync(model, ct);
+            var identity = await GetQcnIdentityAsync(model,
+                SelectedPort is { IsDiag: true } selected ? selected : null, ct);
             var port = RequireDiagPort();
             var rollbackFolder = Directory.Exists(_s.Settings.Current.BackupFolder)
                 ? _s.Settings.Current.BackupFolder
@@ -2535,11 +3307,18 @@ public sealed class MainViewModel : ObservableObject
             await _s.Qcn.BackupAsync(port, rollback, identity, ct);
             _s.Log.Info("qcn", "Pre-restore QCN backup: " + rollback);
 
+            var target = await RevalidateQcnTargetAsync(model, identity, ct);
+            port = target.DiagPort;
+            identity = target.Identity;
+            QcnTargetVerifier verifier = (_, expected, token) =>
+                RevalidateQcnTargetAsync(model, expected, token);
+
             QcnRestoreResult result;
             try
             {
                 result = await _s.Qcn.RestoreAsync(port, file,
-                    new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback), ct);
+                    new QcnRestoreOptions(identity, AllowUnverifiedImport: false, rollback,
+                        TargetVerifier: verifier), ct);
             }
             catch (InvalidOperationException ex)
                 when (ex.Message.Contains("not proven", StringComparison.OrdinalIgnoreCase))
@@ -2552,14 +3331,20 @@ public sealed class MainViewModel : ObservableObject
                     destructive: true);
                 if (!allow)
                     throw new OperationCanceledException();
+                var unverifiedTarget = await RevalidateQcnTargetAsync(model, identity, ct);
+                port = unverifiedTarget.DiagPort;
+                identity = unverifiedTarget.Identity;
                 result = await _s.Qcn.RestoreAsync(port, file,
-                    new QcnRestoreOptions(identity, AllowUnverifiedImport: true, rollback), ct);
+                    new QcnRestoreOptions(identity, AllowUnverifiedImport: true, rollback,
+                        TargetVerifier: verifier), ct);
             }
 
-            SetStatus(result.IdentityVerified
-                ? L("qcn.restoreVerified", "QCN restored; the backup identity matched this phone.")
-                : L("qcn.restoreUnverified",
-                    "QCN restored as an unverified import. The NV content was not read back."));
+            var identityText = result.IdentityVerified
+                ? L("qcn.restoreVerified", "The backup identity matched this phone.")
+                : L("qcn.restoreUnverified", "This was an unverified import. NV content was not read back.");
+            SetStatus(_s.Localization.Format("qcn.restoreToolReported",
+                "QCN write finished: the tool reported success; NV content was not read back. {0}",
+                identityText));
         });
     }
 
@@ -2620,7 +3405,8 @@ public sealed class MainViewModel : ObservableObject
                     var tables = await _s.Operations.ReadPartitionMapAsync(session, ct);
                     var misc = ToolboxOperations.FindPartition(tables, "misc")
                                ?? throw new InvalidOperationException("misc partition not found.");
-                    await _s.Operations.WriteUserPartitionAsync(session, model, misc, image, ct);
+                    var identity = CaptureOperationIdentity(session);
+                    await _s.Operations.WriteUserPartitionAsync(session, model, misc, image, ct, identity);
                     await _s.Edl.RebootToSystemAsync(session.Port, session.Memory, session.WorkDirectory, ct);
                     return;
                 }
@@ -2904,6 +3690,31 @@ public sealed class MainViewModel : ObservableObject
             MessageBoxButton.YesNo, destructive ? MessageBoxImage.Warning : MessageBoxImage.Question,
             MessageBoxResult.No);
         return result == MessageBoxResult.Yes;
+    }
+
+    private bool ConfirmPartitionWrite(PartitionLocation part, string title, string message)
+    {
+        if (!PartitionSafetyPolicy.IsSensitive(part.Name))
+            return Confirm(title, message, destructive: true);
+        var risk = PartitionSafetyPolicy.Classify(part.Name) switch
+        {
+            PartitionRiskClass.BootChain => L("partition.riskBootChain", "boot chain"),
+            PartitionRiskClass.DeviceSpecific => L("partition.riskDeviceSpecific",
+                "device identity / calibration / modem NV"),
+            _ => L("partition.riskGpt", "GPT / metadata")
+        };
+        var warning = _s.Localization.Format("partition.sensitiveWarning",
+            "Risk class: {0}.\nExact target: {1}\nLUN: {2}\nStart sector: {3}\nSector count: {4}\nSize: {5}",
+            risk, part.Name, part.Lun, part.StartSector, part.SectorCount, part.SizeText);
+        var check = _s.Localization.Format("partition.sensitiveCheck",
+            "I verified the phone, the exact partition label, LUN and geometry, and I have a valid backup.",
+            part.Name);
+        var inputLabel = _s.Localization.Format("partition.sensitiveType",
+            "Type the exact partition label {0} to unlock the write button:", part.Name);
+        return LockConfirmDialog.Show(Application.Current?.MainWindow, title,
+            message + "\n\n" + warning, check, inputLabel,
+            L("partition.sensitiveConfirmButton", "Write to this partition"),
+            L("common.cancel", "Cancel"), part.Name);
     }
 
     private string L(string key, string fallback)

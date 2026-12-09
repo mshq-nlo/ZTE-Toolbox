@@ -56,7 +56,7 @@
                            Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,16,0,6" />
 
                 <TextBox x:Name="ConfirmInput" Grid.Row="4" Style="{StaticResource AppleTextBox}"
-                         MaxLength="16" TextChanged="ConfirmInput_TextChanged"
+                         MaxLength="64" TextChanged="ConfirmInput_TextChanged"
                          KeyDown="ConfirmInput_KeyDown" />
 
                 <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,21,0,0">

@@ -1,28 +1,26 @@
-ZTE Family Toolbox 1.0.0 — нативная Windows-версия
+ZTE Family Toolbox 2.0.3 — native Windows edition
 ====================================================
 
-build\
-  ZteToolbox.exe — один самодостаточный файл (~59 МБ). Внутри уже
-  находится .NET runtime, поэтому устанавливать .NET отдельно не нужно.
-  payload\ — инструменты ADB/fastboot/EDL/scrcpy и файлы моделей.
-  README.md — документация.
+Release assets
+--------------
+ZTE-Toolbox-2.0.3-win-x64.7z
+  ZteToolbox.exe (self-contained, no .NET install needed) and payload\.
+  Keep payload next to the executable. Run ZteToolbox.exe directly as
+  administrator, not through dotnet or PowerShell.
 
-  Всего в build три элемента: exe, папка payload и README (~215 МБ).
-  Запускайте build\ZteToolbox.exe напрямую от имени администратора.
-  Папку build можно переносить целиком, но нельзя отделять payload от exe.
+ZTE-Toolbox-2.0.3-single.exe
+  One self-contained executable with the payload embedded. On first launch
+  it extracts payload to %LOCALAPPDATA%\ZteToolbox\payload\<version>.
 
-source\
-  Исходный код C#/WPF: страницы, сервисы, модели, локализация,
-  темы, иконка Resources\ZteToolbox.ico и файл проекта ZteToolbox.csproj.
-  В tests\ZteToolbox.Tests находится офлайн-набор тестов (fake EDL/GPT).
-  Папка payload намеренно не дублируется, чтобы не занимать ещё ~156 МБ —
-  она уже есть в ..\build\payload. Инструкция по сборке:
-  source\BUILD-FROM-SOURCE.txt.
+ZTE-Toolbox-2.0.3-source.zip
+  Full C#/WPF source tree, offline tests and documentation. The payload is
+  not duplicated in the source archive; use the release payload folder.
 
-Важно:
-- Приложение требует прав администратора.
-- Перед прошивкой обязательно сделайте полную EDL-резервную копию.
-- Проект не проверялся на реальном телефоне. Все опасные операции
-  выполняйте на свой риск.
-- Не запускайте приложение через dotnet или PowerShell — используйте
-  ZteToolbox.exe, чтобы не появлялось окно терминала.
+Important
+---------
+- Administrator rights are required.
+- Make a complete EDL backup before any write operation.
+- The UI and all 80 offline tests were verified without a physical phone.
+  Real fh_loader/Firehose writes, Full Restore GPT recovery and Full Flash
+  rollback after a real cable pull remain unverified on hardware.
+- A wrong image, model or firmware package can permanently brick the phone.
