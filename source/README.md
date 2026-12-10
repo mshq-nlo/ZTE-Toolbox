@@ -1,6 +1,6 @@
 # ZTE Family Toolbox — Native Windows Edition
 
-Version 2.0.3 · Windows 10/11 x64 · Administrator required
+Version 2.0.4 · Windows 10/11 x64 · Administrator required
 
 This is a native C#/WPF replacement for the original ZTE Family Toolbox 1.2.8-beta2. It does not launch or wrap the original `.bat` scripts. ADB, fastboot, EDL, QCN and the bundled payload tools are called directly by the application.
 

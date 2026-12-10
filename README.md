@@ -6,12 +6,12 @@
 
 **A native C#/WPF reimplementation of the Chinese «中兴家族工具箱» — no BAT wrappers, no console windows, no bundled shell scripts.**
 
-[![Version](https://img.shields.io/badge/version-2.0.3-5E5CE6?style=flat-square)](../../releases/latest)
+[![Version](https://img.shields.io/badge/version-2.0.4-5E5CE6?style=flat-square)](../../releases/latest)
 [![Based on](https://img.shields.io/badge/based_on-ZTE_Family_Toolbox_1.3.1-30B0C7?style=flat-square)](#what-changed-in-200)
 [![Platform](https://img.shields.io/badge/platform-Windows_10%2F11_x64-0078D4?style=flat-square)](#edl-9008-requirements)
 [![.NET](https://img.shields.io/badge/.NET-10-512BD4?style=flat-square)](https://dotnet.microsoft.com/)
 [![License](https://img.shields.io/badge/license-MIT-2EA44F?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-80%2F80_passing-2EA44F?style=flat-square)](#tests)
+[![Tests](https://img.shields.io/badge/tests-89%2F89_passing-2EA44F?style=flat-square)](#tests)
 
 [Download](#download) · [Screenshots](#screenshots) · [Supported models](#supported-models) · [Build](#build-from-source) · [Changelog](CHANGELOG.md)
 
@@ -38,11 +38,11 @@ Grab a build from the [**Releases**](../../releases/latest) page:
 
 | File | Contents |
 |---|---|
-| `ZTE-Toolbox-2.0.3-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
-| `ZTE-Toolbox-2.0.3-single.exe` | One self-contained executable with the whole payload embedded |
+| `ZTE-Toolbox-2.0.4-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
+| `ZTE-Toolbox-2.0.4-single.exe` | One self-contained executable with the whole payload embedded |
 | `SHA256SUMS.txt` | SHA-256 checksums for both downloads |
 
-The 2.0.3 archive contains `ZteToolbox.exe`, `payload/` and `LICENSE`. Unpack it completely and keep `payload` next to the executable.
+The 2.0.4 archive contains `ZteToolbox.exe`, `payload/` and `LICENSE`. Unpack it completely and keep `payload` next to the executable.
 The single-file build needs no `payload` folder — on first launch it extracts the bundled payload to
 `%LOCALAPPDATA%\ZteToolbox\payload\<version>` and reuses that copy afterward.
 Run either build **as administrator**. The binary payload is not stored in git — it is attached to the release only.
@@ -88,7 +88,7 @@ GitHub's Source code ZIP/TAR.GZ archives are generated automatically; no separat
 </tr>
 </table>
 
-<sub>Screenshots show the 2.0.3 desktop UI. No phone was connected while they were captured.</sub>
+<sub>Screenshots show the desktop UI. No phone was connected while they were captured.</sub>
 
 ---
 
@@ -347,6 +347,15 @@ dotnet run --project source\tests\ZteToolbox.Tests
 ```text
 PASS  XML plan selects rawprogram only and rejects patch XML
 PASS  Synthetic GPT: alternate LBA, CRC and vbmeta_a removal
+PASS  GPT backup uses physical LBA context, not file offset
+PASS  EDL backup read range is derived from the backup header
+PASS  eMMC 512-byte GPT backup uses 128x128 geometry
+PASS  Backup GPT rejects CRC, LBA, GUID and range mismatches
+PASS  Sahara exit 1 with Firehose marker requires a GPT probe
+PASS  Sahara cancellation diagnostics are saved
+PASS  Process runner preserves Unicode paths and legacy output
+PASS  Process runner drains output after timeout
+PASS  EDL diagnostic package contains only safe artifacts
 PASS  flashabl unlock on NX769J slot b with fake EDL
 PASS  Failed frp write leaves manifest and pending marker
 PASS  Cancellation after the first unlock write still restores
@@ -396,6 +405,7 @@ PASS  GPT image CRC validation
 PASS  Primary and backup GPT mismatch
 PASS  Full flash journal uses actual XML ranges
 PASS  XML programs must match the GPT
+PASS  Multiple XML files journal every program
 PASS  Firmware symlink escape is rejected
 PASS  Full backup preflight accepts a verified backup
 PASS  Full flash rejects a different physical device
@@ -425,7 +435,7 @@ PASS  Manual partition write requires the exact slot name
 PASS  Manual partition write rejects unsafe images
 PASS  Manual partition and EDL confirmation localization
 
-80/80 tests passed.
+89/89 tests passed.
 ```
 
 The tests need `source\payload` (or `source\..\build\payload`). Create a junction if your payload lives elsewhere:

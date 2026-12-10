@@ -16,8 +16,8 @@ env:
   DOTNET_NOLOGO: '1'
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
-  PAYLOAD_ARCHIVE_URL: ${{ vars.PAYLOAD_ARCHIVE_URL || 'https://github.com/mshq-nlo/ZTE-Toolbox/releases/download/v2.0.3/ZTE-Toolbox-2.0.3-win-x64.7z' }}
-  PAYLOAD_ARCHIVE_SHA256: ${{ vars.PAYLOAD_ARCHIVE_SHA256 || 'e56c37b22a1590bf0cd36fa2bd60d4be56189d2119b9e7de686c44c065d7c7ec' }}
+  PAYLOAD_ARCHIVE_URL: ${{ vars.PAYLOAD_ARCHIVE_URL || 'https://github.com/mshq-nlo/ZTE-Toolbox/releases/download/v2.0.4/ZTE-Toolbox-2.0.4-win-x64.7z' }}
+  PAYLOAD_ARCHIVE_SHA256: ${{ vars.PAYLOAD_ARCHIVE_SHA256 || 'a811b460c887069d099c75581fb78d2b5970ada926fe934b3837329f07bc6220' }}
 
 jobs:
   release:

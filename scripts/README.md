@@ -21,7 +21,7 @@ The release workflow is [.github/workflows/release.yml](../.github/workflows/rel
 
 ## Payload source
 
-The payload is intentionally not stored in git. The workflow downloads it from the approved release archive and verifies its SHA-256 before extraction. Defaults are the payload from the existing v2.0.3 portable archive.
+The payload is intentionally not stored in git. The workflow downloads it from the approved release archive and verifies its SHA-256 before extraction. Defaults are the payload from the existing v2.0.4 portable archive.
 
 To change the payload baseline without editing the workflow, set these repository variables:
 
@@ -36,9 +36,9 @@ The packaging script can be run against an existing publish directory:
 
 ```powershell
 ./scripts/New-ReleasePackage.ps1 `
-  -Version 2.0.3 `
-  -PortableDirectory build/release-2.0.3-audit `
-  -SingleExe build/ZTE-Toolbox-2.0.3-single.exe `
+  -Version 2.0.4 `
+  -PortableDirectory build/release-2.0.4-final `
+  -SingleExe build/package-2.0.4-final/ZTE-Toolbox-2.0.4-single.exe `
   -OutputDirectory build/package-check/release `
   -NotesPath build/package-check/ci/release-notes.md
 ```
