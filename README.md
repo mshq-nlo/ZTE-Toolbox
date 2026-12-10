@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/screenshots/01-overview.png" alt="ZTE Family Toolbox — native Windows edition" width="880">
+<img src="docs/screenshots/00-overview.png" alt="ZTE Family Toolbox — native Windows edition" width="880">
 
 # ZTE Family Toolbox · Native Windows Edition
 
