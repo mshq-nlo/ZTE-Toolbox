@@ -96,7 +96,7 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<PartitionLocation> Partitions { get; } = [];
     public ObservableCollection<LogEntry> Logs => _s.Log.Entries;
     public string LogFolder => _s.Log.LogDirectory;
-    public string ApplicationVersion => "2.0.3";
+    public string ApplicationVersion => "2.0.4";
 
     public DeviceSnapshot Device
     {
@@ -1400,7 +1400,8 @@ public sealed class MainViewModel : ObservableObject
         SelectedPort = live;
         _lastConfirmedEdlTarget = new EdlTargetConfirmation(
             model.Product, live.TargetKey, live.Name, live.InstanceId);
-        SetStatus(L("status.sendingProgrammer", "Sending the EDL programmer..."));
+        SetStatus(L("status.verifyingEdl",
+            "Sending the programmer; verifying Firehose and GPT (read-only)..."));
         var session = await _s.Operations.OpenSessionAsync(model, live.Number, SelectedMemory, ct);
         SetStatus(L("status.edlReady", "EDL is ready. Storage: ") + session.Memory.ToUpperInvariant());
         return session;
@@ -3681,6 +3682,39 @@ public sealed class MainViewModel : ObservableObject
         catch (Exception ex)
         {
             MessageBox.Show(ex.Message);
+        }
+    }
+
+    public void ExportEdlDiagnostics()
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = L("logs.diagnostics", "EDL diagnostics"),
+            Filter = "ZIP archive (*.zip)|*.zip",
+            FileName = $"ZTE-Toolbox-EDL-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip",
+            InitialDirectory = Directory.Exists(BackupFolder) ? BackupFolder : null
+        };
+        if (dialog.ShowDialog() != true) return;
+        try
+        {
+            var preview = EdlDiagnosticPackage.Preview(_s.Paths.WorkDirectory);
+            var listing = string.Join(Environment.NewLine,
+                preview.Files.Select(file => $"  {file.Name}  ({file.Size} bytes)"));
+            var question = L("logs.diagnosticsWarning", preview.Warning) + Environment.NewLine + Environment.NewLine +
+                           listing + Environment.NewLine + Environment.NewLine +
+                           L("logs.diagnosticsContinue", "Create the diagnostic archive?");
+            if (MessageBox.Show(question, L("logs.diagnostics", "EDL diagnostics"),
+                    MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+                return;
+            var path = EdlDiagnosticPackage.Create(_s.Paths.WorkDirectory, _s.Log.LogDirectory,
+                dialog.FileName, _s.Paths.Root);
+            _s.Log.Success("diagnostics", "EDL diagnostic package saved: " + path);
+            SetStatus(L("logs.diagnosticsSaved", "EDL diagnostics saved: ") + path);
+        }
+        catch (Exception ex)
+        {
+            _s.Log.Error("diagnostics", "Could not create EDL diagnostic package: " + ex.Message);
+            MessageBox.Show(ex.Message, "ZTE Toolbox", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 

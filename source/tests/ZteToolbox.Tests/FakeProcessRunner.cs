@@ -42,6 +42,8 @@ public sealed class FakeProcessRunner : IProcessRunner
     public bool GptFailLun0 { get; set; } = true;
     public byte[] GptBytes { get; set; } = GptSynthetic.CreateDefault();
     public int GptLun { get; set; } = 4;
+    public ProcessResult SaharaResult { get; set; } = new(
+        0, "[portstatus]firehose\nFIREHOSE MODE DETECTED\n", "", false, false);
     public string SlotOutput { get; set; } = "[BasicInfo]\nSlot_Current b\n";
 
     public Task<ProcessResult> RunAsync(
@@ -60,6 +62,7 @@ public sealed class FakeProcessRunner : IProcessRunner
         var result = tool switch
         {
             "fh_loader.exe" => HandleFhLoader(args),
+            "qsaharaserver.exe" => SaharaResult,
             "gpttool.exe" => HandleGptTool(args),
             "qcntool.exe" => HandleQcnTool(args),
             "magiskboot.exe" => new ProcessResult(MagiskbootExitCode, MagiskbootOutput, "", false, false),
@@ -193,7 +196,8 @@ public sealed class FakeProcessRunner : IProcessRunner
         var data = new byte[length];
 
         var isGpt = fileName.StartsWith("gpt_main", StringComparison.OrdinalIgnoreCase)
-                    || fileName.StartsWith("gpt_backup", StringComparison.OrdinalIgnoreCase);
+                    || fileName.StartsWith("gpt_backup", StringComparison.OrdinalIgnoreCase)
+                    || fileName.StartsWith("probe_", StringComparison.OrdinalIgnoreCase);
         if (isGpt && lun == GptLun)
         {
             var sourceOffset = checked((int)(start * (ulong)sectorSize));

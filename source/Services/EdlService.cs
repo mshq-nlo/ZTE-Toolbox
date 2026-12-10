@@ -38,8 +38,19 @@ public static class EdlStorage
     }
 }
 
+public sealed record SaharaHandoffResult(
+    int ExitCode,
+    bool ProcessSucceeded,
+    bool HandoffMarkerFound,
+    string Summary,
+    ProcessResult Process)
+{
+    public bool CandidateHandoff => HandoffMarkerFound;
+}
+
 public sealed class EdlService
 {
+    private static readonly TimeSpan SaharaUploadTimeout = TimeSpan.FromSeconds(90);
     private readonly IProcessRunner _process;
     private readonly PayloadPaths _paths;
     private readonly LogService _log;
@@ -59,7 +70,7 @@ public sealed class EdlService
             throw new FileNotFoundException("EDL programmer not found", programmerPath);
 
         Directory.CreateDirectory(workDir);
-        await SendProgrammerAsync(port, programmerPath, ct);
+        var handoff = await SendProgrammerAsync(port, programmerPath, ct, workDir);
 
         var memory = EdlStorage.Normalize(requestedMemory);
         if (memory == EdlStorage.Spinor)
@@ -89,15 +100,19 @@ public sealed class EdlService
 
             throw new InvalidOperationException(
                 "Unable to detect UFS/eMMC storage: the read-only GPT probe failed. " +
+                DescribeHandoff(handoff) + " " +
                 "Re-enter 9008 mode and try again, or select the storage type manually.");
         }
 
         var accepted = await TryConfigureAsync(port, memory, configurePlan, workDir, ct);
+        _log.Info("edl", $"Firehose configure probe: {(accepted ? "accepted" : "not acknowledged")}");
         var storageValidated = await ProbeMemoryAsync(port, memory, workDir, ct);
+        _log.Info("edl", $"{memory.ToUpperInvariant()} GPT probe: {(storageValidated ? "valid" : "invalid")}");
+        _log.Info("edl", $"EDL session verified: {storageValidated.ToString().ToLowerInvariant()}");
         if (!storageValidated)
             throw new InvalidOperationException(
                 $"The {memory} storage probe failed: Firehose did not return a valid GPT. " +
-                "The session is not ready for reads or writes.");
+                DescribeHandoff(handoff) + " The session is not ready for reads or writes.");
         if (!accepted)
             _log.Warn("edl",
                 $"{memory} configure was not acknowledged, but the read-only GPT probe succeeded. " +
@@ -106,7 +121,8 @@ public sealed class EdlService
         return memory;
     }
 
-    public async Task SendProgrammerAsync(int port, string programmerPath, CancellationToken ct)
+    public async Task<SaharaHandoffResult> SendProgrammerAsync(int port, string programmerPath,
+        CancellationToken ct, string? diagnosticDir = null)
     {
         var portArg = $@"\\.\COM{port}";
         string[] args;
@@ -136,22 +152,128 @@ public sealed class EdlService
         }
 
         _log.Info("edl", isMulti ? "Sending multi-image programmer..." : "Sending programmer...");
+        _log.Info("edl", $"Waiting for the Sahara hello (up to {SaharaUploadTimeout.TotalSeconds:0} s)...");
         var result = await _process.RunAsync(_paths.Tool("QSaharaServer.exe"), args,
-            source: "sahara", timeout: TimeSpan.FromMinutes(3), cancellationToken: ct);
-        var text = result.Combined;
-        var accepted = text.Contains("File transferred successfully", StringComparison.OrdinalIgnoreCase)
-                       || text.Contains("Successfully uploaded all images", StringComparison.OrdinalIgnoreCase)
-                       || text.Contains("[portstatus]firehose", StringComparison.OrdinalIgnoreCase);
+            source: "sahara", timeout: SaharaUploadTimeout, cancellationToken: ct);
+        await WriteSaharaDiagnosticsAsync(diagnosticDir, result);
+        return EvaluateSahara(result, ct);
+    }
+
+    private SaharaHandoffResult EvaluateSahara(ProcessResult result, CancellationToken ct)
+    {
+        var firehoseMarker = result.ContainsAsciiMarker("[portstatus]firehose")
+                             || result.ContainsAsciiMarker("FIREHOSE MODE DETECTED")
+                             || result.ContainsAsciiMarker("EVENT FIREHOSE");
+        _log.Info("edl", $"Sahara process exited: code={result.ExitCode}");
+        _log.Info("edl", $"Firehose handoff marker observed: {firehoseMarker.ToString().ToLowerInvariant()}");
+        var uploadMarker = result.ContainsAsciiMarker("File transferred successfully")
+                           || result.ContainsAsciiMarker("Successfully uploaded all images");
+        var summary = $"Sahara exit {result.ExitCode}; firehoseMarker={firehoseMarker}; " +
+                      $"uploadMarker={uploadMarker}; timedOut={result.TimedOut}; cancelled={result.Cancelled}; " +
+                      $"stdoutBytes={result.RawOutput?.Length ?? 0}; stderrBytes={result.RawError?.Length ?? 0}";
+        _log.Info("edl", summary);
+
+        if (result.Cancelled)
+            throw new OperationCanceledException("Sahara programmer upload was cancelled.", ct);
+        if (result.TimedOut)
+            throw new InvalidOperationException(
+                $"Sahara programmer upload timed out after {SaharaUploadTimeout.TotalSeconds:0} seconds. " +
+                "The phone did not answer the EDL hello. Re-enter 9008 mode with the phone powered off, " +
+                "try another USB port or cable, then retry.\n" + Tail(result.Combined));
+
+        var handoff = new SaharaHandoffResult(result.ExitCode, result.Success, firehoseMarker, summary, result);
+        if (firehoseMarker)
+        {
+            if (result.ExitCode != 0)
+                _log.Warn("edl",
+                    $"Sahara exited with code {result.ExitCode} after reporting Firehose. " +
+                    "The handoff is unverified; the read-only GPT probe must confirm it.");
+            else
+                _log.Success("edl", "Sahara reported a Firehose handoff; verification follows.");
+            return handoff;
+        }
+
         if (!result.Success)
             throw new InvalidOperationException(
                 $"Sahara programmer upload failed (exit {result.ExitCode}" +
                 (result.TimedOut ? ", timeout" : "") + (result.Cancelled ? ", cancelled" : "") +
-                "). Re-enter 9008 mode and try again.\n" + text);
-        if (!accepted)
+                "). Re-enter 9008 mode and try again.\n" + Tail(result.Combined));
+
+        throw new InvalidOperationException(
+            "Sahara programmer upload did not report a Firehose handoff. " +
+            "Re-enter 9008 mode and try again.\n" + Tail(result.Combined));
+    }
+
+    public async Task VerifyFirehoseAsync(int port, string memory, string configurePlan, string workDir,
+        SaharaHandoffResult handoff, CancellationToken ct)
+    {
+        var normalized = EdlStorage.Normalize(memory);
+        if (!EdlStorage.IsSupported(normalized))
+            throw new NotSupportedException($"Storage type '{memory}' cannot be verified.");
+        var accepted = await TryConfigureAsync(port, normalized, configurePlan, workDir, ct);
+        _log.Info("edl", $"Firehose configure probe: {(accepted ? "accepted" : "not acknowledged")}");
+        var validated = await ProbeMemoryAsync(port, normalized, workDir, ct);
+        _log.Info("edl", $"{normalized.ToUpperInvariant()} GPT probe: {(validated ? "valid" : "invalid")}");
+        _log.Info("edl", $"EDL session verified: {validated.ToString().ToLowerInvariant()}");
+        if (!validated)
             throw new InvalidOperationException(
-                "Sahara programmer upload did not report a Firehose handoff. " +
-                "Re-enter 9008 mode and try again.\n" + text);
-        _log.Success("edl", "Programmer accepted; device is in Firehose mode.");
+                $"The {normalized} storage probe failed: Firehose did not return a valid GPT. " +
+                DescribeHandoff(handoff) + " The session is not ready for reads or writes.");
+        if (!accepted)
+            _log.Warn("edl",
+                $"{normalized} configure was not acknowledged, but the read-only GPT probe succeeded.");
+        _log.Success("edl", $"{normalized} storage confirmed by GPT probe after Sahara handoff.");
+    }
+
+    private static string DescribeHandoff(SaharaHandoffResult handoff) =>
+        handoff.Summary + (handoff.ExitCode != 0
+            ? " The Firehose marker did not prove a successful upload; the read-only GPT probe did not validate it."
+            : "");
+
+    private async Task WriteSaharaDiagnosticsAsync(string? dir, ProcessResult result)
+    {
+        if (string.IsNullOrWhiteSpace(dir)) return;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            if (result.RawOutput is { Length: > 0 } rawOut)
+                await File.WriteAllBytesAsync(Path.Combine(dir, "sahara_stdout.bin"), rawOut,
+                    CancellationToken.None);
+            if (result.RawError is { Length: > 0 } rawErr)
+                await File.WriteAllBytesAsync(Path.Combine(dir, "sahara_stderr.bin"), rawErr,
+                    CancellationToken.None);
+            var lines = new List<string>
+            {
+                $"[exit] {result.ExitCode}",
+                $"[timedOut] {result.TimedOut}",
+                $"[cancelled] {result.Cancelled}",
+                $"[stdoutBytes] {result.RawOutput?.Length ?? 0}",
+                $"[stderrBytes] {result.RawError?.Length ?? 0}"
+            };
+            if (!string.IsNullOrWhiteSpace(result.Combined))
+            {
+                lines.Add("[output]");
+                lines.Add(result.Combined);
+            }
+            else
+            {
+                lines.Add("[no output] QSaharaServer produced no output before it was stopped. " +
+                          "It was still waiting for the phone's Sahara hello; the phone may have rebooted " +
+                          "or left EDL mode.");
+            }
+            await File.WriteAllTextAsync(Path.Combine(dir, "sahara_output.txt"),
+                string.Join(Environment.NewLine, lines), CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _log.Trace("sahara", "Could not save raw Sahara diagnostics: " + ex.Message);
+        }
+    }
+
+    private static string Tail(string text, int lines = 20)
+    {
+        var parts = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        return string.Join(Environment.NewLine, parts.Skip(Math.Max(0, parts.Length - lines)));
     }
 
     private async Task<bool> TryConfigureAsync(int port, string memory, string plan, string workDir, CancellationToken ct)
@@ -235,10 +357,26 @@ public sealed class EdlService
             var data = await File.ReadAllBytesAsync(probe, ct);
             var validation = GptParser.ValidateCrc(data, sectorSize);
             if (validation.HeaderCrcValid && validation.EntriesValid) return true;
+            var detail = "";
+            try
+            {
+                var header = GptParser.ReadHeader(data, sectorSize, 0);
+                detail = $" headerCrc=0x{header.StoredHeaderCrc:x8}/0x{header.ComputedHeaderCrc:x8}" +
+                         $" entriesCrc=0x{header.StoredEntriesCrc:x8}/0x{header.ComputedEntriesCrc:x8}" +
+                         $" entriesOffset={header.EntriesOffset}";
+            }
+            catch (Exception infoEx)
+            {
+                detail = " headerInfo=" + infoEx.Message;
+            }
             _log.Warn("edl",
                 $"{memory} probe returned bytes but not a valid GPT " +
-                $"(header CRC {validation.HeaderCrcValid}, entries CRC {validation.EntriesValid}).");
+                $"(header CRC {validation.HeaderCrcValid}, entries CRC {validation.EntriesValid})." + detail);
             return false;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {

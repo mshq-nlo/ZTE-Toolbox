@@ -5,6 +5,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [2.0.4] — 2026-12-10
+
+EDL backup diagnostic fix. The payload content is unchanged; the application version is 2.0.4.
+
+### Fixed
+
+- **Sahara handoff (P0):** a non-zero QSaharaServer exit code is no longer treated as a failed upload when the process emitted a Firehose handoff marker. The candidate handoff still requires a read-only Firehose configure and GPT probe before the EDL session is accepted; timeouts, missing markers and failed probes remain fatal.
+- **Backup GPT range and validation (P0):** the backup read range is now derived from the backup header's `PartitionEntryLBA`, entry count, entry size and sector size, including vendor gap sectors. Entry offsets are calculated from the physical buffer start LBA instead of a fixed "entries before header" layout. Header/entry CRCs, current/alternate LBAs, disk GUID, usable range and read bounds are validated independently against the primary GPT.
+- **NX769J false failure:** the real 20480-byte backup block contains a 1-sector entry array at offset 0, three gap sectors and the backup header at offset 16384. The old heuristic calculated offset 12288; the fixed parser calculates offset 0 and verifies stored/computed CRC `0x1bc435ed`. The reported backup GPT CRC error was a parser offset defect, not proven device damage.
+- **Native tool output:** raw stdout/stderr bytes are preserved, ASCII handoff markers are checked on raw bytes, and display text is decoded from UTF-16, strict UTF-8 or Windows OEM/ANSI without assuming UTF-8. Mixed lines that contain a GBK Chinese prefix and a Windows path are split at the drive path so the Cyrillic path is decoded as ANSI instead of corrupting it as GBK. Output is drained after a timeout or cancellation instead of being discarded with the cancelled read task.
+- **Sahara diagnostics on stop:** `sahara_output.txt` is now written even when the operation is cancelled or times out, with explicit `timedOut`, `cancelled` and byte-count fields. If QSaharaServer produced no output because it was still waiting for the phone's hello, the file says so instead of looking like a healthy empty run.
+- **EDL hello timeout:** the programmer handshake is limited to 90 seconds and the error now tells the user to re-enter 9008 mode from a powered-off phone and try another USB port or cable.
+
+### Added
+
+- **EDL diagnostics export:** the Logs page can create a support ZIP with GPT metadata/CRCs, probe files, Sahara output, `port_trace.txt`, session metadata and two newest app logs. Partition images, QCN/NV, IMEI, serial numbers and userdata are excluded; the Windows username is masked in text artifacts.
+- **Session metadata:** new EDL sessions write `session.json` before the programmer handshake, then update it to `ready`, `failed` or `cancelled`. A failed session is therefore visible in the diagnostics export instead of an older successful session being selected.
+
+### Tests
+
+- The suite now has **89 tests**, all passing. Coverage includes the Sahara exit-1/marker/probe matrix, cancellation diagnostics, timeout output draining, dynamic backup ranges for UFS and eMMC, CRC/LBA/GUID/range rejection, Cyrillic paths, mixed GBK/ANSI paths and legacy output, and the diagnostic-package allowlist/masking.
+- Real NX769J GPT files were verified offline: both copies parse, all CRCs match and all 12 partitions agree.
+- A physical NX769J session was verified for this build: a complete EDL backup finished with 106/106 manifest hashes valid, reboot worked and scrcpy worked. 97 of 106 images are byte-identical to the previous ZTE Family Toolbox backup (2026-12-04), including `super`, boot, init_boot and all static firmware; the 9 differences are mutable partitions (`frp`, `logfs`, `metadata`, `modemst1`, `modemst2`, `persist`, `recovery_b`, `xbl_sc_logs`, `ztecfg`). `recovery_a` is exact; `recovery_b` is a different custom recovery build (+3,100 bytes ramdisk), not a read error. Flash, full restore and cable-pull recovery remain unverified on hardware.
+
+---
+
 ## [2.0.3] — 2026-12-09
 
 Safety and recovery release. The payload content is unchanged; the application version is 2.0.3.

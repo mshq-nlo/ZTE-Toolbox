@@ -102,9 +102,9 @@ The app shows the current test-signing/Secure Boot state and asks before changin
 
 ## 7. Risks and current validation status
 
-**No physical phone was available during development.** The UI, navigation, dialogs, countdowns, language switching, model database and detection parsers were tested with synthetic data and Windows UI automation. Real ADB/fastboot/EDL/QCN operations, spoofed bootloader properties and actual firmware flashing were not validated on hardware.
+**Physical NX769J validation is partial.** A real NX769J session verified a complete EDL backup, the app's reboot path and scrcpy. The backup produced 106/106 manifest-valid images, all 12 GPT partitions and both GPT copies validated, and 97/106 images were byte-identical to the previous ZTE Family Toolbox backup; the 9 differences were mutable runtime/config/log partitions. Real ADB/fastboot/EDL/QCN writes, spoofed bootloader properties and actual firmware flashing were not validated on hardware.
 
-All **80 offline tests** use a fake EDL/process runner. They prove application logic, validation order, journal transitions and failure handling, but they do **not** prove the semantics of the real bundled `fh_loader.exe` or Firehose. In particular, partial `rawprogram` writes, readback of the written prefix, preservation of the untouched tail, Full Restore recovery between the two GPT writes, and Full Flash rollback after a real cable pull still require a hardware smoke test on a non-critical, recoverable test device. Do not run those experiments on your only phone.
+All **89 offline tests** use a fake EDL/process runner. They prove application logic, validation order, journal transitions and failure handling, but they do **not** prove the semantics of the real bundled `fh_loader.exe` or Firehose. In particular, partial `rawprogram` writes, readback of the written prefix, preservation of the untouched tail, Full Restore recovery between the two GPT writes, and Full Flash rollback after a real cable pull still require a hardware smoke test on a non-critical, recoverable test device. Do not run those experiments on your only phone.
 
 Recommended hardware smoke-test plan:
 

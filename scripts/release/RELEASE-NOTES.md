@@ -19,7 +19,15 @@ The same values are attached as `SHA256SUMS.txt`. Verify them after downloading.
 
 ### Tests and verification
 
-The complete offline test suite passed, and the Debug and Release builds completed with 0 warnings and 0 errors. Tests use fake ADB, fastboot, EDL and QCN runners; they do not replace a physical phone.
+The complete offline test suite passed (**89/89**), and the Debug and Release builds completed with 0 errors. Tests use fake ADB, fastboot, EDL and QCN runners; they do not replace a physical phone. A NuGet vulnerability-index warning may appear when the index is not reachable.
+
+On a physical NX769J, the following were verified for this build:
+
+- **EDL full backup:** 106/106 image hashes and sizes match `backup.json`; all 12 GPT partitions and the primary/backup GPT files validate.
+- **Reboot:** the app's reboot path worked.
+- **scrcpy:** screen mirroring launched and worked.
+
+A byte comparison with the previous backup found **97/106 images identical**, including `super`, boot, init_boot, vendor_boot and the static firmware partitions. The 9 differences are expected mutable data (`frp`, `logfs`, `metadata`, `modemst1`, `modemst2`, `persist`, `recovery_b`, `xbl_sc_logs`, `ztecfg`). `recovery_a` is identical; `recovery_b` is a different custom recovery build (ramdisk +3,100 bytes), not a read error.
 
 ### Hardware verification limits
 

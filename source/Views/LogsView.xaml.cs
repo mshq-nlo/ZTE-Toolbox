@@ -39,6 +39,7 @@ public partial class LogsView : UserControl
             LogList.ScrollIntoView(LogList.Items[^1]);
     }
 
+    private void Diagnostics_Click(object sender, RoutedEventArgs e) => Vm.ExportEdlDiagnostics();
     private void Copy_Click(object sender, RoutedEventArgs e) => Vm.CopyLogToClipboard();
     private void Clear_Click(object sender, RoutedEventArgs e) => Vm.ClearLog();
     private void Open_Click(object sender, RoutedEventArgs e) => Vm.OpenLogFolder();

@@ -251,15 +251,107 @@ public sealed class ToolboxOperations
         var memory = string.IsNullOrWhiteSpace(requestedMemory) || requestedMemory == EdlStorage.Auto
             ? EdlStorage.Normalize(model.StorageType)
             : EdlStorage.Normalize(requestedMemory);
-        var resolved = await _edl.PrepareAsync(port, programmer, memory, model.EdlConfigurePlan, work, ct);
-        return new EdlSession(port, resolved, work, programmer);
+        WriteSessionMetadata(work, model, port, memory, programmer, "preparing");
+        try
+        {
+            var resolved = await _edl.PrepareAsync(port, programmer, memory, model.EdlConfigurePlan, work, ct);
+            WriteSessionMetadata(work, model, port, resolved, programmer, "ready");
+            return new EdlSession(port, resolved, work, programmer);
+        }
+        catch (OperationCanceledException)
+        {
+            WriteSessionMetadata(work, model, port, memory, programmer, "cancelled");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            WriteSessionMetadata(work, model, port, memory, programmer, "failed",
+                ex.GetType().Name + ": " + ex.Message);
+            throw;
+        }
     }
 
     public async Task SendProgrammerOnlyAsync(ToolboxModel model, int port, CancellationToken ct)
     {
         var programmer = _paths.ProgrammerPath(model.Product)
                          ?? throw new FileNotFoundException($"EDL programmer for {model.Product} is missing.");
-        await _edl.SendProgrammerAsync(port, programmer, ct);
+        var work = _paths.NewWorkDirectory("edl-firehose-" + model.Product);
+        var memory = EdlStorage.Normalize(model.StorageType);
+        WriteSessionMetadata(work, model, port, memory, programmer, "preparing");
+        try
+        {
+            var handoff = await _edl.SendProgrammerAsync(port, programmer, ct, work);
+            if (!EdlStorage.IsSupported(memory))
+                throw new InvalidOperationException(
+                    "Storage type is not fixed for this model. Open the EDL session instead of using Send Firehose only.");
+            await _edl.VerifyFirehoseAsync(port, memory, model.EdlConfigurePlan, work, handoff, ct);
+            WriteSessionMetadata(work, model, port, memory, programmer, "ready");
+        }
+        catch (OperationCanceledException)
+        {
+            WriteSessionMetadata(work, model, port, memory, programmer, "cancelled");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            WriteSessionMetadata(work, model, port, memory, programmer, "failed",
+                ex.GetType().Name + ": " + ex.Message);
+            throw;
+        }
+    }
+
+    private void WriteSessionMetadata(string work, ToolboxModel model, int port, string memory,
+        string programmer, string status, string? error = null)
+    {
+        try
+        {
+            var metadata = new
+            {
+                schemaVersion = 2,
+                createdAt = DateTimeOffset.Now.ToString("O"),
+                appVersion = typeof(ToolboxOperations).Assembly.GetName().Version?.ToString(),
+                status,
+                error,
+                product = model.Product,
+                model = model.EnglishName,
+                comPort = port,
+                storage = memory,
+                sectorSize = EdlStorage.IsSupported(memory) ? EdlStorage.SectorSize(memory) : (int?)null,
+                edlConfigurePlan = model.EdlConfigurePlan,
+                programmerFile = Path.GetFileName(programmer),
+                programmerSha256 = TryHashFile(programmer)
+            };
+            var path = Path.Combine(work, "session.json");
+            var temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(temp,
+                    JsonSerializer.Serialize(metadata, new JsonSerializerOptions { WriteIndented = true }));
+                File.Move(temp, path, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("edl", "Could not write session metadata: " + ex.Message);
+        }
+    }
+
+    private static string? TryHashFile(string path)
+    {
+        try
+        {
+            using var sha = SHA256.Create();
+            using var stream = File.OpenRead(path);
+            return Convert.ToHexString(sha.ComputeHash(stream)).ToLowerInvariant();
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public async Task<List<PartitionTable>> ReadPartitionMapAsync(EdlSession session, CancellationToken ct,
@@ -291,9 +383,11 @@ public sealed class ToolboxOperations
             }
 
             List<GptPartition> parsed;
+            GptHeaderInfo primaryInfo;
             try
             {
-                parsed = GptParser.Parse(raw, sectorSize, lun);
+                primaryInfo = GptParser.ReadHeader(raw, sectorSize, 0);
+                parsed = GptParser.ParseValidated(raw, sectorSize, lun, 0);
             }
             catch (InvalidDataException ex) when (IsMissingGpt(ex))
             {
@@ -308,23 +402,65 @@ public sealed class ToolboxOperations
                 continue;
             }
 
-            var backupLba = GptParser.ReadAlternateLba(raw, sectorSize);
-            var backupSectors = session.Memory.Equals(EdlStorage.Emmc, StringComparison.OrdinalIgnoreCase)
-                ? 33ul : 5ul;
-            var backupStart = backupLba + 1 >= backupSectors ? backupLba + 1 - backupSectors : 0;
-            if (backupLba == 0 || backupStart == 0)
+            LogGptDiagnostics(session, lun, "primary", primaryInfo, 0,
+                (ulong)(raw.Length / sectorSize), raw.Length);
+
+            var backupHeaderLba = primaryInfo.AlternateLba;
+            if (backupHeaderLba == 0 || backupHeaderLba == primaryInfo.CurrentLba)
                 throw new InvalidDataException($"LUN {lun} GPT has no usable backup header location.");
 
+            var entryBytes = checked((long)primaryInfo.EntryCount * primaryInfo.EntrySize);
+            var entrySectors = checked((ulong)((entryBytes + sectorSize - 1) / sectorSize));
+            var backupHeaderFile = Path.Combine(session.WorkDirectory, $"gpt_backup_header{lun}.bin");
             var backupFile = Path.Combine(session.WorkDirectory, $"gpt_backup{lun}.bin");
+            ulong backupStart;
+            ulong backupSectors;
             try
             {
+                // Read just the backup header first. Its PartitionEntryLBA is the
+                // authoritative location of the entry array and is not always
+                // immediately before the header on vendor layouts.
+                await _edl.ReadSectorsAsync(session.Port, session.Memory, lun, backupHeaderLba,
+                    1, backupHeaderFile, session.WorkDirectory, ct);
+                var headerRaw = await File.ReadAllBytesAsync(backupHeaderFile, ct);
+                var backupHeader = GptParser.ReadHeader(headerRaw, sectorSize, (long)backupHeaderLba);
+                if (!backupHeader.HeaderCrcValid)
+                    throw new InvalidDataException(
+                        $"Backup GPT header CRC is invalid (stored 0x{backupHeader.StoredHeaderCrc:x8}, " +
+                        $"computed 0x{backupHeader.ComputedHeaderCrc:x8}).");
+                if (backupHeader.CurrentLba != backupHeaderLba)
+                    throw new InvalidDataException(
+                        $"Backup GPT header is at LBA {backupHeaderLba}, but its CurrentLBA is " +
+                        $"{backupHeader.CurrentLba}.");
+                if (backupHeader.EntryCount != primaryInfo.EntryCount
+                    || backupHeader.EntrySize != primaryInfo.EntrySize)
+                    throw new InvalidDataException(
+                        "Primary and backup GPT entry counts/sizes do not match.");
+                if (backupHeader.PartitionEntryLba == 0)
+                    throw new InvalidDataException("Backup GPT PartitionEntryLBA is zero.");
+
+                var entryEnd = checked(backupHeader.PartitionEntryLba + entrySectors);
+                var headerEnd = checked(backupHeaderLba + 1);
+                backupStart = Math.Min(backupHeader.PartitionEntryLba, backupHeaderLba);
+                var backupEnd = Math.Max(entryEnd, headerEnd);
+                if (backupStart == 0 || backupEnd <= backupStart)
+                    throw new InvalidDataException("Backup GPT range is invalid.");
+                backupSectors = checked(backupEnd - backupStart);
+                var maxBackupSectors = checked((ulong)(4L * 1024 * 1024 / sectorSize + 1));
+                if (backupSectors > maxBackupSectors)
+                    throw new InvalidDataException(
+                        $"Backup GPT read range is unexpectedly large: {backupSectors} sectors.");
+
                 await _edl.ReadSectorsAsync(session.Port, session.Memory, lun, backupStart,
-                    (int)backupSectors, backupFile, session.WorkDirectory, ct);
+                    checked((int)backupSectors), backupFile, session.WorkDirectory, ct);
                 var backupRaw = await File.ReadAllBytesAsync(backupFile, ct);
-                var backupParsed = GptParser.Parse(backupRaw, sectorSize, lun);
+                var backupInfo = GptParser.ReadHeader(backupRaw, sectorSize, (long)backupStart);
+                var backupParsed = GptParser.ParseValidated(backupRaw, sectorSize, lun, (long)backupStart);
+                GptParser.ValidateBackupAgainstPrimary(primaryInfo, backupInfo, backupStart, backupSectors);
                 if (!SameLayout(parsed, backupParsed))
                     throw new InvalidDataException(
                         $"LUN {lun}: primary and backup GPT layouts do not match.");
+                LogGptDiagnostics(session, lun, "backup", backupInfo, backupStart, backupSectors, backupRaw.Length);
             }
             catch (OperationCanceledException)
             {
@@ -337,6 +473,8 @@ public sealed class ToolboxOperations
                         $"LUN {lun}: the backup GPT could not be validated: {ex.Message}", ex);
                 _log.Warn("edl", $"LUN {lun}: backup GPT was not validated: {ex.Message}");
                 backupFile = "";
+                backupStart = 0;
+                backupSectors = 0;
             }
 
             var partitions = parsed.Select(p => new PartitionLocation(
@@ -350,6 +488,37 @@ public sealed class ToolboxOperations
 
     private static bool IsMissingGpt(InvalidDataException ex) =>
         ex.Message.Contains("signature not found", StringComparison.OrdinalIgnoreCase);
+
+    private void LogGptDiagnostics(EdlSession session, int lun, string copy, GptHeaderInfo info,
+        ulong readStartLba, ulong readSectors, long fileBytes)
+    {
+        var sectorSize = EdlStorage.SectorSize(session.Memory);
+        var entriesEnd = info.PartitionEntryLba + (ulong)Math.Max(info.EntrySectors, 0);
+        var readEnd = readStartLba + readSectors;
+        var summary =
+            $"storage={session.Memory}; sectorSize={sectorSize}; lun={lun}; copy={copy}; " +
+            $"fileBytes={fileBytes}; readLba={readStartLba}..{readEnd - 1}; " +
+            $"headerLba={info.CurrentLba}; alternateLba={info.AlternateLba}; " +
+            $"entryLba={info.PartitionEntryLba}..{entriesEnd - 1}; entries={info.EntryCount}x{info.EntrySize}; " +
+            $"headerOffset={info.HeaderOffset}; entriesOffset={info.EntriesOffset}; " +
+            $"bufferStartLba={info.BufferStartLba}; " +
+            $"headerCrc=0x{info.StoredHeaderCrc:x8}/0x{info.ComputedHeaderCrc:x8}; " +
+            $"entriesCrc=0x{info.StoredEntriesCrc:x8}/0x{info.ComputedEntriesCrc:x8}";
+        _log.Info("edl-gpt", summary);
+        try
+        {
+            var trace = Path.Combine(session.WorkDirectory, "port_trace.txt");
+            var block = $"[ZTE-TOOLBOX-GPT]{Environment.NewLine}" +
+                        $"time={DateTime.UtcNow:O}{Environment.NewLine}" +
+                        summary.Replace("; ", Environment.NewLine, StringComparison.Ordinal) +
+                        Environment.NewLine;
+            File.AppendAllText(trace, block);
+        }
+        catch (Exception ex)
+        {
+            _log.Trace("edl-gpt", "Could not append GPT diagnostics to port_trace.txt: " + ex.Message);
+        }
+    }
 
     private static bool SameLayout(IReadOnlyList<GptPartition> primary, IReadOnlyList<GptPartition> backup)
     {

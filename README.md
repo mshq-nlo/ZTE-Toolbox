@@ -92,6 +92,12 @@ GitHub's Source code ZIP/TAR.GZ archives are generated automatically; no separat
 
 ---
 
+## What changed in 2.0.4
+
+2.0.4 fixes the EDL backup diagnostic path. A non-zero QSaharaServer exit is no longer treated as a failed upload when a Firehose handoff marker is present, and the handoff is confirmed by a read-only configure/GPT probe. The backup GPT range is derived from the header geometry instead of a fixed offset, which removes the false NX769J CRC failure. Native tool output decoding now auto-detects UTF-16, strict UTF-8, CP1251, CP866 and GBK, including mixed lines where a Chinese prefix is followed by a Windows path. The suite has **89 offline tests**, all passing.
+
+On a physical NX769J, a complete EDL backup, reboot and scrcpy were verified. The backup contains 106 images; all 106 match the manifest SHA-256 and size, all 12 GPT partitions and both GPT copies validate. 97 of 106 images are byte-identical to the previous ZTE Family Toolbox backup, including `super`, boot, init_boot and the static firmware. The 9 differences are expected mutable data; `recovery_a` is exact and `recovery_b` is a different custom recovery build. Flash/Restore and cable-pull recovery were not validated on hardware.
+
 ## What changed in 2.0.3
 
 2.0.3 is a safety and recovery release. It adds operation-level journals for full flash, full restore and QCN restore, binds backups to a physical device, fixes the sector range used for partial images and adds image-based partition suggestions. It also adds recovery for an interrupted GPT transaction, a confirmed rollback of an interrupted full flash, bounded sparse validation and a separate **Flash any partition** page. The payload content is unchanged. All **80 offline tests** pass.

@@ -21,6 +21,8 @@
                     </TextBlock>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Style="{StaticResource SecondaryButton}" Content="{DynamicResource logs.diagnostics}"
+                            Margin="0,0,8,0" Click="Diagnostics_Click" />
                     <Button Style="{StaticResource SecondaryButton}" Content="{DynamicResource logs.copy}"
                             Margin="0,0,8,0" Click="Copy_Click" />
                     <Button Style="{StaticResource SecondaryButton}" Content="{DynamicResource logs.openFolder}"

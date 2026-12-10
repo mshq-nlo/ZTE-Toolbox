@@ -44,6 +44,33 @@ public sealed class GptDisk
 
 public readonly record struct GptValidation(bool HeaderCrcValid, bool EntriesValid);
 
+/// <summary>
+/// Validated GPT header metadata plus the physical byte ranges calculated from
+/// the header itself. BufferStartLba is the LBA of byte zero in the read buffer.
+/// </summary>
+public sealed class GptHeaderInfo
+{
+    public long HeaderOffset { get; init; }
+    public long BufferStartLba { get; init; }
+    public ulong CurrentLba { get; init; }
+    public ulong AlternateLba { get; init; }
+    public ulong FirstUsableLba { get; init; }
+    public ulong LastUsableLba { get; init; }
+    public Guid DiskGuid { get; init; }
+    public ulong PartitionEntryLba { get; init; }
+    public uint EntryCount { get; init; }
+    public uint EntrySize { get; init; }
+    public long EntryBytes { get; init; }
+    public long EntrySectors { get; init; }
+    public long EntriesOffset { get; init; }
+    public uint StoredHeaderCrc { get; init; }
+    public uint ComputedHeaderCrc { get; init; }
+    public uint StoredEntriesCrc { get; init; }
+    public uint ComputedEntriesCrc { get; init; }
+    public bool HeaderCrcValid { get; init; }
+    public bool EntriesValid { get; init; }
+}
+
 public static class GptParser
 {
     private static readonly Guid EfiSystemPartition = new("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
@@ -55,44 +82,31 @@ public static class GptParser
     /// Parses a GPT only after validating both CRCs and every partition range.
     /// Callers must not use unvalidated partition coordinates for a write.
     /// </summary>
-    public static List<GptPartition> ParseValidated(byte[] data, int sectorSize, int lun = 0)
+    public static List<GptPartition> ParseValidated(byte[] data, int sectorSize, int lun = 0,
+        long? bufferStartLba = null)
     {
         if (sectorSize <= 0) throw new ArgumentOutOfRangeException(nameof(sectorSize));
         if (data is null) throw new ArgumentNullException(nameof(data));
 
-        var headerOffset = FindHeaderOffset(data, sectorSize);
-        if (headerOffset < 0)
-            throw new InvalidDataException("GPT header signature not found.");
-
-        var validation = ValidateCrc(data, sectorSize);
-        if (!validation.HeaderCrcValid)
-            throw new InvalidDataException("GPT header CRC is invalid.");
-        if (!validation.EntriesValid)
-            throw new InvalidDataException("GPT partition entry array CRC is invalid.");
+        var header = ReadHeader(data, sectorSize, bufferStartLba);
+        if (!header.HeaderCrcValid)
+            throw new InvalidDataException(
+                $"GPT header CRC is invalid (stored 0x{header.StoredHeaderCrc:x8}, computed 0x{header.ComputedHeaderCrc:x8}).");
+        if (!header.EntriesValid)
+            throw new InvalidDataException(
+                $"GPT partition entry array CRC is invalid (stored 0x{header.StoredEntriesCrc:x8}, " +
+                $"computed 0x{header.ComputedEntriesCrc:x8}, offset {header.EntriesOffset}).");
 
         try
         {
-            var headerSize = BitConverter.ToUInt32(data, headerOffset + 12);
-            if (headerSize < 92 || headerSize > sectorSize || headerOffset + headerSize > data.Length)
-                throw new InvalidDataException("Unsupported GPT header size.");
-
-            var currentLba = BitConverter.ToUInt64(data, headerOffset + 24);
-            var alternateLba = BitConverter.ToUInt64(data, headerOffset + 32);
-            var firstUsable = BitConverter.ToUInt64(data, headerOffset + 40);
-            var lastUsable = BitConverter.ToUInt64(data, headerOffset + 48);
-            var entryLba = BitConverter.ToUInt64(data, headerOffset + 72);
-            var entryCount = BitConverter.ToUInt32(data, headerOffset + 80);
-            var entrySize = BitConverter.ToUInt32(data, headerOffset + 84);
-            if (entrySize < 128 || entrySize > 4096 || entryCount == 0 || entryCount > 1024)
-                throw new InvalidDataException("Unsupported GPT entry layout.");
-            if (alternateLba == 0 || alternateLba == entryLba)
-                throw new InvalidDataException("GPT alternate LBA is invalid.");
-            var diskSectors = Math.Max(currentLba, alternateLba) + 1;
-            if (firstUsable < 2 || lastUsable < firstUsable || lastUsable >= diskSectors)
-                throw new InvalidDataException("GPT usable LBA range is invalid.");
-
-            var length = checked((long)entryCount * entrySize);
-            var entriesOffset = ResolveEntriesOffset(data, headerOffset, entryLba, sectorSize, length);
+            var currentLba = header.CurrentLba;
+            var alternateLba = header.AlternateLba;
+            var firstUsable = header.FirstUsableLba;
+            var lastUsable = header.LastUsableLba;
+            var entryCount = header.EntryCount;
+            var entrySize = header.EntrySize;
+            var length = header.EntryBytes;
+            var entriesOffset = header.EntriesOffset;
 
             var result = new List<GptPartition>();
             for (var i = 0; i < entryCount; i++)
@@ -125,13 +139,131 @@ public static class GptParser
                 });
             }
 
-            ValidateLayout(result, firstUsable, lastUsable, diskSectors);
+            ValidateLayout(result, firstUsable, lastUsable, Math.Max(currentLba, alternateLba) + 1);
             return result;
         }
         catch (OverflowException ex)
         {
             throw new InvalidDataException("GPT arithmetic overflow.", ex);
         }
+    }
+
+    /// <summary>
+    /// Reads a GPT header and calculates the physical byte ranges from its own LBA
+    /// fields. An explicit bufferStartLba is required when the caller deliberately
+    /// reads a range that does not start at LBA 0 (for example a backup GPT block).
+    /// </summary>
+    public static GptHeaderInfo ReadHeader(byte[] data, int sectorSize, long? bufferStartLba = null)
+    {
+        if (data is null) throw new ArgumentNullException(nameof(data));
+        if (sectorSize <= 0) throw new ArgumentOutOfRangeException(nameof(sectorSize));
+
+        var headerOffset = FindHeaderOffset(data, sectorSize);
+        if (headerOffset < 0 || headerOffset + 92 > data.Length)
+            throw new InvalidDataException("GPT header signature not found.");
+
+        var headerSize = BitConverter.ToUInt32(data, headerOffset + 12);
+        if (headerSize < 92 || headerSize > sectorSize || headerOffset + headerSize > data.Length)
+            throw new InvalidDataException("Unsupported GPT header size.");
+
+        var storedHeaderCrc = BitConverter.ToUInt32(data, headerOffset + 16);
+        var headerBytes = new byte[headerSize];
+        Buffer.BlockCopy(data, headerOffset, headerBytes, 0, (int)headerSize);
+        headerBytes[16] = headerBytes[17] = headerBytes[18] = headerBytes[19] = 0;
+        var computedHeaderCrc = Crc32(headerBytes);
+
+        var currentLba = BitConverter.ToUInt64(data, headerOffset + 24);
+        var alternateLba = BitConverter.ToUInt64(data, headerOffset + 32);
+        var firstUsable = BitConverter.ToUInt64(data, headerOffset + 40);
+        var lastUsable = BitConverter.ToUInt64(data, headerOffset + 48);
+        var diskGuid = new Guid(data.AsSpan(headerOffset + 56, 16));
+        var entryLba = BitConverter.ToUInt64(data, headerOffset + 72);
+        var entryCount = BitConverter.ToUInt32(data, headerOffset + 80);
+        var entrySize = BitConverter.ToUInt32(data, headerOffset + 84);
+        var storedEntriesCrc = BitConverter.ToUInt32(data, headerOffset + 88);
+        if (entrySize < 128 || entrySize > 4096 || entryCount == 0 || entryCount > 1024)
+            throw new InvalidDataException("Unsupported GPT entry layout.");
+        if (alternateLba == 0 || alternateLba == entryLba)
+            throw new InvalidDataException("GPT alternate LBA is invalid.");
+        var diskSectors = Math.Max(currentLba, alternateLba) + 1;
+        if (firstUsable < 2 || lastUsable < firstUsable || lastUsable >= diskSectors)
+            throw new InvalidDataException("GPT usable LBA range is invalid.");
+
+        var entryBytes = checked((long)entryCount * entrySize);
+        var entrySectors = checked((entryBytes + sectorSize - 1) / sectorSize);
+        var resolvedStart = ResolveBufferStart(data, headerOffset, currentLba, sectorSize, bufferStartLba);
+        var entriesOffset = -1L;
+        var computedEntriesCrc = 0u;
+        if (resolvedStart >= 0 && entryLba >= (ulong)resolvedStart)
+        {
+            var offset = checked((long)(entryLba - (ulong)resolvedStart) * sectorSize);
+            if (offset >= 0 && offset + entryBytes <= data.Length)
+            {
+                entriesOffset = offset;
+                computedEntriesCrc = Crc32(data.AsSpan((int)offset, (int)entryBytes));
+            }
+        }
+
+        return new GptHeaderInfo
+        {
+            HeaderOffset = headerOffset,
+            BufferStartLba = resolvedStart,
+            CurrentLba = currentLba,
+            AlternateLba = alternateLba,
+            FirstUsableLba = firstUsable,
+            LastUsableLba = lastUsable,
+            DiskGuid = diskGuid,
+            PartitionEntryLba = entryLba,
+            EntryCount = entryCount,
+            EntrySize = entrySize,
+            EntryBytes = entryBytes,
+            EntrySectors = entrySectors,
+            EntriesOffset = entriesOffset,
+            StoredHeaderCrc = storedHeaderCrc,
+            ComputedHeaderCrc = computedHeaderCrc,
+            StoredEntriesCrc = storedEntriesCrc,
+            ComputedEntriesCrc = computedEntriesCrc,
+            HeaderCrcValid = computedHeaderCrc == storedHeaderCrc,
+            EntriesValid = entriesOffset >= 0 && computedEntriesCrc == storedEntriesCrc
+        };
+    }
+
+    /// <summary>
+    /// Compares a validated backup header with the primary header. The caller must
+    /// pass the physical range that was actually read so an entry array outside
+    /// that range is rejected instead of being inferred from file contents.
+    /// </summary>
+    public static void ValidateBackupAgainstPrimary(GptHeaderInfo primary, GptHeaderInfo backup,
+        ulong readStartLba, ulong readSectors)
+    {
+        if (primary is null) throw new ArgumentNullException(nameof(primary));
+        if (backup is null) throw new ArgumentNullException(nameof(backup));
+        if (!backup.HeaderCrcValid)
+            throw new InvalidDataException("Backup GPT header CRC is invalid.");
+        if (!backup.EntriesValid)
+            throw new InvalidDataException("Backup GPT partition entry array CRC is invalid.");
+        if (backup.CurrentLba != primary.AlternateLba)
+            throw new InvalidDataException(
+                $"Backup GPT CurrentLBA {backup.CurrentLba} does not match primary AlternateLBA {primary.AlternateLba}.");
+        if (backup.AlternateLba != primary.CurrentLba)
+            throw new InvalidDataException(
+                $"Backup GPT AlternateLBA {backup.AlternateLba} does not point to primary CurrentLBA {primary.CurrentLba}.");
+        if (backup.DiskGuid != primary.DiskGuid)
+            throw new InvalidDataException("Primary and backup GPT disk GUIDs do not match.");
+        if (backup.EntryCount != primary.EntryCount || backup.EntrySize != primary.EntrySize)
+            throw new InvalidDataException("Primary and backup GPT entry layouts do not match.");
+        if (backup.FirstUsableLba != primary.FirstUsableLba || backup.LastUsableLba != primary.LastUsableLba)
+            throw new InvalidDataException("Primary and backup GPT usable LBA ranges do not match.");
+
+        if (readSectors == 0 || backup.CurrentLba < readStartLba
+            || backup.CurrentLba - readStartLba >= readSectors)
+            throw new InvalidDataException("Backup GPT header is outside the read range.");
+        if (backup.PartitionEntryLba < readStartLba
+            || backup.PartitionEntryLba - readStartLba >= readSectors
+            || backup.EntrySectors > (long)(readSectors - (backup.PartitionEntryLba - readStartLba)))
+            throw new InvalidDataException("Backup GPT entry array is outside the read range.");
+        if (backup.EntriesOffset < 0)
+            throw new InvalidDataException("Backup GPT entry array is outside the read buffer.");
     }
 
     public static void ValidateLayout(IReadOnlyList<GptPartition> partitions, ulong firstUsable,
@@ -175,16 +307,55 @@ public static class GptParser
         int sectorSize, long length)
     {
         if (length <= 0) throw new InvalidDataException("GPT partition entries are empty.");
-        var absolute = checked((long)entryLba * sectorSize);
-        if (absolute >= 0 && absolute + length <= data.Length) return absolute;
+        var currentLba = headerOffset + 24 <= data.Length
+            ? BitConverter.ToUInt64(data, headerOffset + 24) : 0;
+        var resolvedStart = ResolveBufferStart(data, headerOffset, currentLba, sectorSize, null);
+        if (resolvedStart >= 0 && entryLba >= (ulong)resolvedStart)
+        {
+            var offset = checked((long)(entryLba - (ulong)resolvedStart) * sectorSize);
+            if (offset >= 0 && offset + length <= data.Length) return offset;
+        }
 
-        // Buffers that start at the primary header: entries follow the header.
-        if (headerOffset + 92 + length <= data.Length) return headerOffset + 92;
+        // A full-disk buffer whose header is in sector 1 starts at LBA 0.
+        if (headerOffset == sectorSize)
+        {
+            var absolute = checked((long)entryLba * sectorSize);
+            if (absolute >= 0 && absolute + length <= data.Length) return absolute;
+        }
 
-        // Buffers that start at the backup entry array: entries precede the header.
+        // A buffer that starts at the header and also contains the following
+        // entry sectors. This is not used for a backup block whose entries
+        // precede the header; those are resolved from LBA above.
+        if (headerOffset == 0 && entryLba == currentLba + 1
+            && sectorSize + length <= data.Length)
+            return sectorSize;
+
+        // Compatibility fallback for callers that pass no usable LBA context.
+        // It is deliberately last and cannot mask a known physical location.
         if (headerOffset - length >= 0) return headerOffset - length;
 
         throw new InvalidDataException("GPT partition entries are outside the read buffer.");
+    }
+
+    private static long ResolveBufferStart(byte[] data, int headerOffset, ulong currentLba,
+        int sectorSize, long? explicitStart)
+    {
+        if (explicitStart is { } start)
+        {
+            if (start < 0) throw new ArgumentOutOfRangeException(nameof(explicitStart));
+            return start;
+        }
+        if (headerOffset <= 0 || headerOffset % sectorSize != 0) return -1;
+        var headerSectors = headerOffset / sectorSize;
+        if (currentLba < (ulong)headerSectors) return -1;
+        try
+        {
+            return checked((long)currentLba - headerSectors);
+        }
+        catch (OverflowException)
+        {
+            return -1;
+        }
     }
 
     /// <summary>
