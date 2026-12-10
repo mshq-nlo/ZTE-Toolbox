@@ -12,9 +12,9 @@ ZTE-Toolbox-2.0.3-single.exe
   One self-contained executable with the payload embedded. On first launch
   it extracts payload to %LOCALAPPDATA%\ZteToolbox\payload\<version>.
 
-ZTE-Toolbox-2.0.3-source.zip
-  Full C#/WPF source tree, offline tests and documentation. The payload is
-  not duplicated in the source archive; use the release payload folder.
+SHA256SUMS.txt
+  SHA-256 checksums for both downloads. GitHub also generates the Source code
+  ZIP/TAR.GZ automatically; no separate source archive is attached.
 
 Important
 ---------

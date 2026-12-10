@@ -40,13 +40,15 @@ Grab a build from the [**Releases**](../../releases/latest) page:
 |---|---|
 | `ZTE-Toolbox-2.0.3-win-x64.7z` | `ZteToolbox.exe` (self-contained, no .NET install needed) + `payload/` + `LICENSE` |
 | `ZTE-Toolbox-2.0.3-single.exe` | One self-contained executable with the whole payload embedded |
+| `SHA256SUMS.txt` | SHA-256 checksums for both downloads |
 
-The 7z archive has no root README/CHANGELOG/THIRD-PARTY files (the original payload keeps its three small tool readmes): unpack it completely and keep `payload` next to the executable.
+The 2.0.3 archive contains `ZteToolbox.exe`, `payload/` and `LICENSE`. Unpack it completely and keep `payload` next to the executable.
 The single-file build needs no `payload` folder — on first launch it extracts the bundled payload to
 `%LOCALAPPDATA%\ZteToolbox\payload\<version>` and reuses that copy afterward.
 Run either build **as administrator**. The binary payload is not stored in git — it is attached to the release only.
+GitHub's Source code ZIP/TAR.GZ archives are generated automatically; no separate source archive is attached.
 
-> **SHA-256** of both release assets is published in the release notes.
+> **SHA-256** of both release assets is available in `SHA256SUMS.txt` and repeated in the release notes.
 
 ---
 
@@ -54,32 +56,39 @@ Run either build **as administrator**. The binary payload is not stored in git �
 
 <table>
 <tr>
+<td width="50%"><img src="docs/screenshots/01-overview.png" alt="Overview"><br><sub><b>Overview</b> — device status, model details and quick actions</sub></td>
 <td width="50%"><img src="docs/screenshots/02-unlock.png" alt="Unlock bootloader"><br><sub><b>Unlock bootloader</b> — native EDL schemes with a safety backup</sub></td>
-<td width="50%"><img src="docs/screenshots/03-magisk.png" alt="Magisk root"><br><sub><b>Magisk root</b> — read, patch and flash the boot image</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/04-variant.png" alt="Firmware variant"><br><sub><b>Firmware variant</b> — new in 2.0.0, switches the branded firmware edition</sub></td>
+<td><img src="docs/screenshots/03-magisk.png" alt="Magisk root"><br><sub><b>Magisk root</b> — read, patch and flash the boot image</sub></td>
+<td><img src="docs/screenshots/04-variant.png" alt="Firmware variant"><br><sub><b>Firmware variant</b> — switch the branded firmware edition</sub></td>
+</tr>
+<tr>
 <td><img src="docs/screenshots/05-edl-flash.png" alt="EDL full flash"><br><sub><b>EDL full flash</b> — every <code>rawprogram*.xml</code> of a firmware package</sub></td>
+<td><img src="docs/screenshots/06-recovery.png" alt="Recovery"><br><sub><b>Recovery</b> — flash TWRP, boot it temporarily, or inject it into boot</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/07-backup.png" alt="Backup and restore"><br><sub><b>Backup &amp; restore</b> — full EDL raw backup plus a flashable XML set</sub></td>
-<td><img src="docs/screenshots/08-recovery.png" alt="Recovery"><br><sub><b>Recovery</b> — flash TWRP, boot it temporarily, or inject it into boot</sub></td>
+<td><img src="docs/screenshots/07-partitions.png" alt="Partitions"><br><sub><b>Partitions</b> — inspect the live GPT and select a partition</sub></td>
+<td><img src="docs/screenshots/08-manual-flash.png" alt="Flash any partition"><br><sub><b>Flash any partition</b> — image checks, write policy and readback</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/09-slots.png" alt="Slot manager"><br><sub><b>Slot manager</b> — A/B switching through fastboot, bootctl or GPT</sub></td>
-<td><img src="docs/screenshots/10-qcn.png" alt="QCN and modem"><br><sub><b>QCN / modem</b> — backup and restore the radio configuration</sub></td>
+<td><img src="docs/screenshots/09-backup.png" alt="Backup and restore"><br><sub><b>Backup &amp; restore</b> — full EDL raw backup plus a flashable XML set</sub></td>
+<td><img src="docs/screenshots/10-slots.png" alt="Slot manager"><br><sub><b>Slot manager</b> — A/B switching through fastboot, bootctl or GPT</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/11-tools.png" alt="Tools"><br><sub><b>Tools</b> — reboots, scrcpy, FRP/efisp, firehose</sub></td>
-<td><img src="docs/screenshots/12-drivers.png" alt="Drivers"><br><sub><b>Drivers</b> — QDLoader driver and test-signing state</sub></td>
+<td><img src="docs/screenshots/11-qcn.png" alt="QCN and modem"><br><sub><b>QCN / modem</b> — backup and restore the radio configuration</sub></td>
+<td><img src="docs/screenshots/12-tools.png" alt="Tools"><br><sub><b>Tools</b> — reboots, scrcpy, FRP/efisp, firehose</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/13-settings.png" alt="Settings"><br><sub><b>Settings</b> — language, theme, folders, defaults</sub></td>
-<td><img src="docs/screenshots/14-logs.png" alt="Logs"><br><sub><b>Logs</b> — every command, exit code and error</sub></td>
+<td><img src="docs/screenshots/13-drivers.png" alt="Drivers"><br><sub><b>Drivers</b> — QDLoader driver and test-signing state</sub></td>
+<td><img src="docs/screenshots/14-settings.png" alt="Settings"><br><sub><b>Settings</b> — language, theme, folders, defaults</sub></td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/screenshots/15-logs.png" alt="Logs"><br><sub><b>Logs</b> — every command, exit code and error</sub></td>
 </tr>
 </table>
 
-<sub>All screenshots were taken on a real RedMagic 9 (NX769J) running REDMAGIC OS 11.0.4 MR1 EU, Android 16.</sub>
+<sub>Screenshots show the 2.0.3 desktop UI. No phone was connected while they were captured.</sub>
 
 ---
 
@@ -448,6 +457,7 @@ dotnet publish source\ZteToolbox.csproj -c Release -r win-x64 --self-contained t
 The first publish command copies `payload/` next to the executable. The second bundles it into
 `ZteToolbox.exe`, which extracts to `%LOCALAPPDATA%\ZteToolbox\payload\<version>` on first launch.
 Full notes: [`source/BUILD-FROM-SOURCE.txt`](source/BUILD-FROM-SOURCE.txt).
+Maintainers: release assets are built, verified and published by the [release workflow](.github/workflows/release.yml); local packaging rules are in [`scripts/README.md`](scripts/README.md).
 
 ---
 
@@ -455,7 +465,9 @@ Full notes: [`source/BUILD-FROM-SOURCE.txt`](source/BUILD-FROM-SOURCE.txt).
 
 ```text
 .
+├── .github/workflows/         # tag-triggered release pipeline
 ├── docs/screenshots/          # screenshots used in this README
+├── scripts/                   # payload restore and release packaging
 ├── source/                    # C# / WPF application
 │   ├── Models/                # device snapshot, model record, GPT, log entry
 │   ├── Services/              # ADB, fastboot, EDL, QCN, GPT, payload, localization

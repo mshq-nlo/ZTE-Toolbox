@@ -1,0 +1,249 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  PAYLOAD_ARCHIVE_URL: ${{ vars.PAYLOAD_ARCHIVE_URL || 'https://github.com/mshq-nlo/ZTE-Toolbox/releases/download/v2.0.3/ZTE-Toolbox-2.0.3-win-x64.7z' }}
+  PAYLOAD_ARCHIVE_SHA256: ${{ vars.PAYLOAD_ARCHIVE_SHA256 || 'e56c37b22a1590bf0cd36fa2bd60d4be56189d2119b9e7de686c44c065d7c7ec' }}
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out the tagged revision
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Validate tag and project version
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG_NAME
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+              throw "Release tags must use vX.Y.Z format, got: $tag"
+          }
+          $version = $Matches[1]
+
+          [xml]$project = Get-Content -LiteralPath 'source\ZteToolbox.csproj' -Raw
+          $versionNode = $project.SelectSingleNode('/Project/PropertyGroup/Version')
+          if ($null -eq $versionNode) {
+              throw 'source/ZteToolbox.csproj does not define a Version property.'
+          }
+          $projectVersion = $versionNode.InnerText.Trim()
+          if ($projectVersion -ne $version) {
+              throw "Tag version $version does not match project version $projectVersion."
+          }
+
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Tag $tag matches project version $projectVersion."
+
+      - name: Restore the approved payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:PAYLOAD_ARCHIVE_URL)) {
+              throw 'PAYLOAD_ARCHIVE_URL is empty.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:PAYLOAD_ARCHIVE_SHA256)) {
+              throw 'PAYLOAD_ARCHIVE_SHA256 is empty.'
+          }
+          ./scripts/Restore-Payload.ps1 -ArchiveUrl $env:PAYLOAD_ARCHIVE_URL -ArchiveSha256 $env:PAYLOAD_ARCHIVE_SHA256
+
+      - name: Verify payload layout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @(
+              'source\payload\tools\adb.exe',
+              'source\payload\tools\fh_loader.exe',
+              'source\payload\db\dev.csv',
+              'source\payload\res',
+              'source\payload\Magisk29.0.apk'
+          )
+          foreach ($path in $required) {
+              if (-not (Test-Path -LiteralPath $path)) {
+                  throw "Required payload entry is missing: $path"
+              }
+          }
+          $count = @(Get-ChildItem -LiteralPath 'source\payload' -Recurse -File).Count
+          if ($count -lt 150) {
+              throw "Payload contains only $count files; expected the complete approved set."
+          }
+          Write-Host "Payload verified: $count files."
+
+      - name: Restore .NET dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path artifacts\ci -Force | Out-Null
+          dotnet restore source\ZteToolbox.csproj 2>&1 | Tee-Object -FilePath artifacts\ci\restore.log
+          if ($LASTEXITCODE -ne 0) { throw 'dotnet restore failed.' }
+          dotnet restore source\tests\ZteToolbox.Tests\ZteToolbox.Tests.csproj 2>&1 | Tee-Object -FilePath artifacts\ci\restore-tests.log
+          if ($LASTEXITCODE -ne 0) { throw 'Test project restore failed.' }
+
+      - name: Build Debug
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build source\ZteToolbox.csproj -c Debug --no-restore 2>&1 | Tee-Object -FilePath artifacts\ci\debug-build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Debug build failed.' }
+
+      - name: Build offline tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build source\tests\ZteToolbox.Tests\ZteToolbox.Tests.csproj -c Debug --no-restore 2>&1 | Tee-Object -FilePath artifacts\ci\debug-test-build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Offline test build failed.' }
+
+      - name: Run offline tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet run --project source\tests\ZteToolbox.Tests -c Debug --no-build 2>&1 | Tee-Object -FilePath artifacts\ci\offline-tests.log
+          if ($LASTEXITCODE -ne 0) { throw 'Offline tests failed.' }
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build source\ZteToolbox.csproj -c Release --no-restore 2>&1 | Tee-Object -FilePath artifacts\ci\release-build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+
+      - name: Publish portable build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet publish source\ZteToolbox.csproj -c Release -r win-x64 --self-contained true -p:DebugType=None -p:DebugSymbols=false -o artifacts\portable 2>&1 | Tee-Object -FilePath artifacts\ci\portable-publish.log
+          if ($LASTEXITCODE -ne 0) { throw 'Portable publish failed.' }
+
+      - name: Publish single executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet publish source\ZteToolbox.csproj -c Release -r win-x64 --self-contained true -p:EmbedPayload=true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o artifacts\single 2>&1 | Tee-Object -FilePath artifacts\ci\single-publish.log
+          if ($LASTEXITCODE -ne 0) { throw 'Single-file publish failed.' }
+
+      - name: Package assets and generate checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/New-ReleasePackage.ps1 -Version $env:VERSION -PortableDirectory artifacts\portable -SingleExe artifacts\single\ZteToolbox.exe -OutputDirectory artifacts\release -NotesPath artifacts\ci\release-notes.md 2>&1 | Tee-Object -FilePath artifacts\ci\package.log
+          if ($LASTEXITCODE -ne 0) { throw 'Release packaging failed.' }
+
+      - name: Enforce the release asset allowlist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = 'artifacts\release'
+          $expected = @(
+              "ZTE-Toolbox-$env:VERSION-win-x64.7z",
+              "ZTE-Toolbox-$env:VERSION-single.exe",
+              'SHA256SUMS.txt'
+          ) | Sort-Object
+          $actual = @(Get-ChildItem -LiteralPath $output -File | ForEach-Object Name | Sort-Object)
+          $difference = Compare-Object -ReferenceObject $expected -DifferenceObject $actual
+          if ($difference) {
+              $details = ($difference | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ', '
+              throw "Release staging contains unexpected assets: $details"
+          }
+          if (@(Get-ChildItem -LiteralPath $output -Directory).Count -gt 0) {
+              throw 'Release staging must not contain subdirectories.'
+          }
+
+          $checksums = @{}
+          foreach ($line in [IO.File]::ReadAllLines((Join-Path $output 'SHA256SUMS.txt'), [Text.Encoding]::ASCII)) {
+              if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+                  throw "Invalid checksum line: $line"
+              }
+              $checksums[$Matches[2]] = $Matches[1]
+          }
+          foreach ($name in $expected) {
+              if ($name -eq 'SHA256SUMS.txt') { continue }
+              $path = Join-Path $output $name
+              $actualHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+              if (-not $checksums.ContainsKey($name) -or $checksums[$name] -ne $actualHash) {
+                  throw "Checksum allowlist verification failed for $name"
+              }
+          }
+          Write-Host "Release assets verified: $($actual -join ', ')"
+
+      - name: Upload CI logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ci-${{ github.run_id }}
+          path: artifacts/ci
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+              throw "Release $env:TAG already exists; refusing to overwrite immutable release assets."
+          }
+
+          $assets = @(
+              "artifacts\release\ZTE-Toolbox-$env:VERSION-win-x64.7z",
+              "artifacts\release\ZTE-Toolbox-$env:VERSION-single.exe",
+              'artifacts\release\SHA256SUMS.txt'
+          )
+          foreach ($asset in $assets) {
+              if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+                  throw "Release asset is missing: $asset"
+              }
+          }
+
+          gh release create $env:TAG --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title "ZTE Family Toolbox $env:VERSION" --notes-file artifacts\ci\release-notes.md @assets
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }
+
+      - name: Verify published release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json assets,isDraft,url | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the published release.' }
+          if ($release.isDraft) { throw 'The published release is still a draft.' }
+
+          $expected = @(
+              "ZTE-Toolbox-$env:VERSION-win-x64.7z",
+              "ZTE-Toolbox-$env:VERSION-single.exe",
+              'SHA256SUMS.txt'
+          ) | Sort-Object
+          $actual = @($release.assets | ForEach-Object name | Sort-Object)
+          $difference = Compare-Object -ReferenceObject $expected -DifferenceObject $actual
+          if ($difference) {
+              $details = ($difference | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ', '
+              throw "Published release asset mismatch: $details"
+          }
+          Write-Host "Published $($release.url) with $($actual -join ', ')."
